@@ -2916,6 +2916,21 @@ def test_gui():
           and win._rect_is_maximized(_normal) is False,
           "quasi=%s normal=%s" % (win._rect_is_maximized(_quasi),
                                   win._rect_is_maximized(_normal)))
+    # 标题栏图标用的判定必须严格：从最大化拖出来、仍然又宽又高的窗口
+    # 不能被当成"还在最大化"（用户实测：拖到 1707×865 图标不回来）。
+    check("perf: UI fullscreen check is strict (quasi size is not maximized)",
+          win._rect_is_fullscreen(_quasi) is False
+          and win._rect_is_fullscreen(_avail) is True)
+    _saved_flag = getattr(win, "_user_normal_state", False)
+    _saved_cache = getattr(win, "_max_state_cache", None)
+    try:
+        win._user_normal_state = True
+        win._max_state_cache = None
+        _not_max = not win._is_window_maximized()
+    finally:
+        win._user_normal_state = _saved_flag
+        win._max_state_cache = _saved_cache
+    check("perf: user-restored window is not reported as maximized", _not_max)
     check("perf: normal-size record rejects maximized-looking geometry",
           "not self._rect_is_maximized(cand)" in _qt_src)
     check("perf: edge handles unmaximize without blocking restyle",
@@ -2949,10 +2964,54 @@ def test_gui():
     # QMenu 背景必须透明（由 _RoundMenu 自绘圆角），否则四角露出方块黑边
     # 菜单必须是"柔边抗锯齿圆角"：自绘底板 + 四周柔边留白，
     # 不能依赖系统裁剪（硬边）或系统阴影（会在窗口外垫一圈方块底）。
+    # 排序下拉也要用柔边圆角（和「管理」菜单统一观感），
+    # 并且不能再用 SetWindowRgn 那种硬边裁剪。
+    check("ui: sort popup uses soft-edge rounding too",
+          "_PopupPanel.PAD" in _qt_src
+          and "class _PopupPanel" in _qt_src)
+    # 顶部那条呼吸光条的边界必须整像素对齐：它紧挨 header 的 1px 分隔线，
+    # 只要边框被抗锯齿成半透明、或者光条用半透明叠加，边界像素就会随
+    # 亮度变化而"上下跑"（点「管理」重绘时最明显）。
+    check("ui: header divider is pixel-aligned (no drifting seam)",
+          "class _HeaderFrame" in _qt_src
+          and "RenderHint.Antialiasing, False" in _qt_src
+          and "mixed = QColor(" in _qt_src)
     # 内容四边必须留同样的 1px：面板边框贴到窗口最外沿时只有左侧会露出来，
     # 看起来就是"最左边没对齐"。
     check("ui: content inset is symmetric on all four sides",
           "root.setContentsMargins(1, 1, 1, 7)" in _qt_src)
+    # 面板自身再画一条左边框，会在标签页范围内多出一条浅色线（上下突然断掉、
+    # 与右侧不对称）。左侧只保留窗口最外沿那一圈描边。
+    check("ui: tab pane has no extra left border line",
+          "QTabWidget::pane {{ border:" in _qt_src
+          and "border-left: 0px;" in _qt_src)
+    # 最外沿描边必须在最顶层覆盖绘制：标题栏/头部/标签栏/搜索区的横向
+    # 分隔线不能把左侧那一条竖线在接缝处咬断。
+    check("ui: window frame overlay is topmost (no seams)",
+          "class _FrameOverlay" in _qt_src
+          and "self._frame_overlay.raise_()" in _qt_src
+          and "self._frame_overlay.set_border(not maxed)" in _qt_src)
+    # Win11 只在活动窗口上画 DWM 边框；失焦时边框消失会让客户区整体位移
+    # 1~2px（用户看到"整列内容下移"）。必须显式关掉这圈系统边框。
+    check("ui: DWM border disabled (no activation shift)",
+          "hwnd, 34, ctypes.byref(_none)" in _qt_src)
+    # 「管理」菜单必须是独立顶层浮层：挂在主窗下会在部分机器上触发父窗
+    # 布局激活，导致点菜单时整列内容下移 1~2px。
+    check("ui: manage menu is an independent top-level popup",
+          "menu = _RoundMenu(None)" in _qt_src
+          and "menu.setStyleSheet(self.styleSheet())" in _qt_src)
+    # 排序下拉的窗口带 pad 柔边，必须左移 pad 才能让可见卡片与按钮左缘对齐。
+    check("ui: sort popup card aligns with its button",
+          "QPoint(-pad, self.height())" in _qt_src)
+    # 外框必须画在内容面上（四边同一支笔），否则 150% DPI 下会出现
+    # "左边有线、右边没线"的不对称（用户截图反馈）。
+    check("ui: window border is drawn on the background layer",
+          "_bg_label.set_border(not maxed)" in _qt_src
+          and "class _BackgroundLabel" in _qt_src
+          and "self._show_border" in _qt_src
+          and "Antialiasing, False" in _qt_src
+          and "p.fillRect(QRectF(rect.left(), rect.top(), 1.0, rect.height()), col)"
+          in _qt_src)
     # 菜单圆角自绘，但**绝不能**偏移布局（actionGeometry/actionAt 覆盖会
     # 让文字与点击区错位——严重 bug，已回退）。布局必须与原生 QMenu 一致。
     check("ui: menu rounding never shifts the layout",

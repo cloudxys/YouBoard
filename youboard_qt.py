@@ -404,6 +404,94 @@ class _RootSurface(QWidget):
             super().paintEvent(event)
 
 
+class _BackgroundLabel(QLabel):
+    """铺满窗口的背景层；同时负责画最外沿的 1px 描边。
+
+    描边必须画在背景层：它盖在 _RootSurface 之上、内容控件之下，
+    而内容四周留了 1px 边距，所以这一圈描边正好露在最外沿。
+    以前画在 QMainWindow.paintEvent 里会被 centralWidget 盖掉，
+    只剩系统边框在左边/上边，150% DPI 下看着就是"最左侧没对齐"。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._show_border = True
+
+    def set_border(self, enabled):
+        enabled = bool(enabled)
+        if enabled == self._show_border:
+            return
+        self._show_border = enabled
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self._show_border:
+            return
+        try:
+            p = QPainter(self)
+            # 关键：必须关抗锯齿，并按"整像素"画这一圈 1px 描边。
+            # 以前开着抗锯齿用 drawRect 画，1px 在 150% DPI 下会被摊成
+            # 2 个物理像素、还带半透明；它又和 root layout 的 1px 边距叠加，
+            # 于是最左侧实际占了 2 个逻辑像素 —— 与上/右/下三边不一致，
+            # 看起来就是"最左边那一列整体往下/往右挪了 1~2 像素"
+            # （点「管理」触发整窗重绘时最容易被看出来）。
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            pen = QPen(qcolor(C['BORDER_LT']), 1)
+            pen.setCosmetic(True)
+            p.setPen(pen)
+            # 四条边分别用 fillRect 画，保证每条都落在整像素上
+            rect = QRectF(self.rect())
+            col = qcolor(C['BORDER_LT'])
+            p.fillRect(QRectF(rect.left(), rect.top(), rect.width(), 1.0), col)
+            p.fillRect(QRectF(rect.left(), rect.bottom() - 1.0, rect.width(), 1.0), col)
+            p.fillRect(QRectF(rect.left(), rect.top(), 1.0, rect.height()), col)
+            p.fillRect(QRectF(rect.right() - 1.0, rect.top(), 1.0, rect.height()), col)
+            p.end()
+        except Exception:
+            pass
+
+
+class _FrameOverlay(QWidget):
+    """最顶层的 1px 外框。
+
+    左侧那一列之所以在标题栏 / 头部 / 标签栏 / 搜索区的接缝处看起来"断开"，
+    是因为这些分段容器各自的横向分隔线一直画到窗口最外沿，把最外那一条
+    竖线在接缝处盖掉了。把外框放到最顶层覆盖绘制后，任何子控件的分隔线
+    都不可能再咬断它 —— 左/右/上/下四条线整窗连续。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._show_border = True
+
+    def set_border(self, enabled):
+        enabled = bool(enabled)
+        if enabled == self._show_border:
+            return
+        self._show_border = enabled
+        self.update()
+
+    def paintEvent(self, event):
+        if not self._show_border:
+            return
+        try:
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            col = qcolor(C['BORDER_LT'])
+            r = self.rect()
+            p.fillRect(QRectF(r.left(), r.top(), r.width(), 1.0), col)
+            p.fillRect(QRectF(r.left(), r.bottom() - 1.0, r.width(), 1.0), col)
+            p.fillRect(QRectF(r.left(), r.top(), 1.0, r.height()), col)
+            p.fillRect(QRectF(r.right() - 1.0, r.top(), 1.0, r.height()), col)
+            p.end()
+        except Exception:
+            pass
+
+
 class _InlineImageDelegate(QStyledItemDelegate):
     """内容列渲染：文本预览的内联换行图标 + 普通文本。
 
@@ -717,6 +805,7 @@ class _RoundMenu(QMenu):
         self._polish_flags()
         super().showEvent(event)
 
+
     def paintEvent(self, event):
         """画抗锯齿圆角底 + 细描边，然后让基类画菜单内容。
 
@@ -960,6 +1049,16 @@ def _update_dwm_frame(widget, maximized=False):
             m = _MARGINS(-1, -1, -1, -1)  # 延伸：拿阴影 + 圆角
         ctypes.windll.dwmapi.DwmExtendFrameIntoClientArea(
             hwnd, ctypes.byref(m))
+        # 关掉 DWM 自己画的那圈边框（DWMWA_BORDER_COLOR = 34, DWMWA_COLOR_NONE）。
+        # Win11 只在"活动窗口"上画这 1px，点菜单让窗口失焦时它会消失，
+        # 客户区整体跟着位移 1~2px —— 用户看到"左列内容整体下移"就是这个。
+        # 我们自己已经画了整像素外框，不需要系统再画一圈。
+        try:
+            _none = ctypes.c_uint(0xFFFFFFFE)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, 34, ctypes.byref(_none), ctypes.sizeof(_none))
+        except Exception:
+            pass
     except Exception:
         pass
 
@@ -1791,6 +1890,9 @@ def build_qss(theme_name="dark", flush=False):
     /* 最大化时去掉面板边框：留着会在窗口四边露出一圈描边色，
        看着就像"四边都预留了一个像素"。普通窗口保留 1px。 */
     QTabWidget::pane {{ border: {_pane_border};
+        /* 左边框去掉：窗口最外沿已经有统一描边，面板再画一条浅色左线，
+           只有在标签页范围内存在，上下会突然"断掉"，左右也不对称。 */
+        border-left: 0px;
         background: {pane_bg}; border-radius: {pane_radius}; }}
     QTabBar {{ background: {pane_bg}; qproperty-drawBase: 0; }}
     QTabBar::tab {{ background: transparent; color: {c['TEXT_MUTED']}; padding: 10px 18px;
@@ -2992,6 +3094,34 @@ for _i, _ch in enumerate("1234567890-=qwertyuiop[]asdfghjkl;'zxcvbnm,./"):
     _KEY_ROW_POS[_ch] = _i / 44.0
 
 
+class _HeaderFrame(QFrame):
+    """顶部品牌栏：底边那条分隔线自己画，保证与像素网格严格对齐。
+
+    QSS 的 1px 边框在 150% DPI 下会落在半像素位置，被抗锯齿成一条
+    半透明过渡像素；而它正下方就是每 33ms 重绘、亮度还在变化的
+    AmbientLightBar，两者缝隙的颜色跟着变，看起来就是"横线上下跑"。
+    这里按设备像素比换算成整数物理像素再画，边界固定不动。
+    """
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        try:
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            dpr = float(self.devicePixelRatioF()) or 1.0
+            # 直接在**逻辑坐标**里画最后 1 个逻辑像素高的横线。
+            # 关键：画笔对齐到半像素（+0.5）并关掉抗锯齿，这样这条线
+            # 正好落在整像素上，不会因为 DPI 缩放被摊成 2~3 个半透明像素。
+            # 之前用 p.scale(dpr,dpr) 再按物理像素算高度，坐标被放大了两次，
+            # 结果这条分隔线变成 2~3px 厚 —— 左侧看起来就比别处"多出 1-2 像素"。
+            h = float(self.height())
+            p.fillRect(QRectF(0.0, h - 1.0, float(self.width()), 1.0),
+                       QColor(C['BORDER']))
+            p.end()
+        except Exception:
+            pass
+
+
 class AmbientLightBar(QWidget):
     """Breathing hue drift + key ripple pulses + action surge light bar."""
 
@@ -3074,18 +3204,35 @@ class AmbientLightBar(QWidget):
         self.update()
 
     def paintEvent(self, event):
-        """Draw a restrained single-accent ambient line."""
+        """画一条会呼吸的强调色细线。
+
+        注意：这条线只有 2px 高，紧挨着上方 header 的 1px 边框。
+        以前先铺一层 BG 底色、再叠一个**半透明** accent，在 150% DPI 下
+        2 逻辑像素会被舍入成 3 个物理像素，最上面那个只被覆盖一部分，
+        形成一条半透明过渡像素。而这条线每 33ms 重绘一次、亮度还在变，
+        那个过渡像素的颜色就跟着一起变 —— 看起来就是"这条横线上下跑、
+        对不齐"（点「管理」弹出菜单时会触发重绘，最明显）。
+
+        现在改成：先把 alpha 混合算成**不透明色**再一次性填充，
+        边界就永远是硬边、不会随亮度变化而"走动"。
+        """
         w = self.width()
         if w < 20:
             return
         t = time.perf_counter() - self._t0
         breath = 0.5 + 0.5 * math.sin(t * 2.0 * math.pi / 4.2)
+        alpha = min(150, int(34 + breath * 42 + self._surge * 74)) / 255.0
+        bg = QColor(C['BG'])
+        ac = QColor(C['ACCENT'])
+        # 在代码里完成 alpha 混合，得到的颜色本身不透明
+        mixed = QColor(
+            int(ac.red() * alpha + bg.red() * (1 - alpha)),
+            int(ac.green() * alpha + bg.green() * (1 - alpha)),
+            int(ac.blue() * alpha + bg.blue() * (1 - alpha)))
         p = QPainter(self)
         p.setPen(Qt.PenStyle.NoPen)
-        p.fillRect(self.rect(), QColor(C['BG']))
-        accent = QColor(C['ACCENT'])
-        accent.setAlpha(min(150, int(34 + breath * 42 + self._surge * 74)))
-        p.fillRect(self.rect(), accent)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        p.fillRect(self.rect(), mixed)
         p.end()
 
 
@@ -6818,13 +6965,18 @@ class _TitleBar(QWidget):
 
     def paintEvent(self, event):
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = self.width(), self.height()
         # 有自定义背景时标题栏半透明，让壁纸透上来
         p.fillRect(self.rect(), qcolor(
             C['GLASS_HEADER'] if _GLASS_ACTIVE else C['SURFACE']))
-        p.setPen(QPen(QColor(C['BORDER']), 1))
-        p.drawLine(0, h - 1, w, h - 1)
+        # 底边 1px 线：必须关抗锯齿、并落在整像素上。
+        # 之前开着 Antialiasing 画 1px 线，在 150% DPI 下会被摊成
+        # 2~3 个半透明像素；它和下方 _HeaderFrame 的分隔线、以及光条
+        # 挨在一起，窗口重绘时这几层的叠加色会变，
+        # 看起来就是"最左侧那一列整体往下挪了 1~2 像素"。
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        p.fillRect(QRectF(0.0, float(h - 1), float(w), 1.0),
+                   QColor(C['BORDER']))
         p.end()
 
 
@@ -7408,18 +7560,43 @@ class DesktopClipboardWidget(QWidget):
 
 
 class _PopupPanel(QFrame):
-    """不透明圆角弹层面板：自绘 SURFACE2 填充 + 细边框 + 圆角。
-    在 WA_TranslucentBackground 下 QSS 的 background 会被忽略（导致弹层透明/出现梯形），
-    因此用 paintEvent 手动绘制，保证面板真正不透明、圆角、无梯形。"""
+    """排序下拉的面板：柔边圆角（与「管理」菜单同一套观感）。
+
+    以前是"直接画一个硬边圆角矩形"，四角是硬切换、挨着桌面看很生硬；
+    「管理」和右键菜单已经改成柔边，这里也统一过来：
+      · 窗口四周留 PAD 像素，由面板自己画逐层衰减的外沿；
+      · 内圈才是真正的不透明圆角面板；
+      · 窗口是透明分层的，外沿之外完全透出桌面。
+    注意：**不改变任何布局**（不加内边距、不改子控件几何），
+    否则菜单项文字和点击区会错位。
+    """
+
+    PAD = 6
+
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        pad = float(self.PAD)
+        inner = QRectF(self.rect()).adjusted(pad, pad, -pad, -pad)
+        radius = 10.0
+        # ① 外沿柔边：由外向内逐层加深，模拟抗锯齿阴影
+        p.setPen(Qt.PenStyle.NoPen)
+        steps = int(pad)
+        for i in range(steps, 0, -1):
+            g = float(i)
+            alpha = int(34.0 * (1.0 - (g / (pad + 1.0))) ** 1.6)
+            if alpha <= 0:
+                continue
+            p.setBrush(QColor(0, 0, 0, alpha))
+            p.drawRoundedRect(inner.adjusted(-g, -g, g, g),
+                              radius + g * 0.6, radius + g * 0.6)
+        # ② 面板主体
         path = QPainterPath()
-        path.addRoundedRect(r, 10.0, 10.0)
-        # 有壁纸时弹层也用半透明底色，避免出现一块死黑
+        path.addRoundedRect(inner, radius, radius)
         p.fillPath(path, qcolor(
             C['GLASS_CARD'] if _GLASS_ACTIVE else C['SURFACE']))
+        # ③ 1px 细边框
+        p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(QColor(C['BORDER_LT']), 1.0))
         p.drawPath(path)
 
@@ -7481,9 +7658,13 @@ class _SortMenuButton(QPushButton):
             QPushButton:hover {{ background: {C['SURFACE3']}; color: {C['TEXT']}; }}
             QFrame#sortSep {{ background: {C['BORDER']}; border: none; }}
         """)
-        pop.setFixedWidth(self.width())
+        # 宽度 = 按钮宽度 + 两侧柔边留白；内容用 layout 边距内缩到内圈，
+        # 这样柔边不会压到菜单文字（layout 边距会同时作用于绘制与命中，
+        # 所以文字和点击区依然一一对应，不会像偏移 actionGeometry 那样错位）。
+        pad = _PopupPanel.PAD
+        pop.setFixedWidth(self.width() + pad * 2)
         lay = QVBoxLayout(pop)
-        lay.setContentsMargins(0, 2, 0, 2)
+        lay.setContentsMargins(pad, pad + 2, pad, pad + 2)
         lay.setSpacing(0)
         self._sortpop = pop
         for i, lab in enumerate(self._labels):
@@ -7497,10 +7678,13 @@ class _SortMenuButton(QPushButton):
                 sep.setFixedHeight(1)
                 lay.addWidget(sep)
         pop.adjustSize()
-        pop.move(self.mapToGlobal(QPoint(0, self.height())))
+        # 窗口四周有 pad 的透明柔边，可见面板从 pad 处开始画。
+        # 所以窗口要左移 pad，可见卡片才会和按钮左边缘严格对齐
+        # （以前窗口对齐按钮左边，卡片看起来整体右偏 6px）。
+        pop.move(self.mapToGlobal(QPoint(-pad, self.height())))
         pop.show()
-        # 四角裁圆 + 角外不绘制：避免露出方块底
-        _round_window_corners(pop, 10)
+        # 不再用 SetWindowRgn 裁圆（那是硬边，会有锯齿台阶）；
+        # 柔边由 _PopupPanel.paintEvent 自绘，窗口是透明分层的。
 
     def _on_pick(self, idx):
         if self._sortpop is not None:
@@ -7597,6 +7781,7 @@ class YouBoardApp(QMainWindow):
         self._max_before_hide = False
         self._last_geo = None      # 记住最后一次真实的窗口位置/大小
         self._last_max = False     # 记住最后一次是否最大化
+        self._user_normal_state = False   # 用户手动还原过（禁止几何兜底误判）
         self._state_ready = False  # 启动稳定后才允许自动保存窗口状态
         self._resize_edge = 0
         self._resize_start_geo = None
@@ -7683,24 +7868,17 @@ class YouBoardApp(QMainWindow):
     # UI construction
     # ------------------------------------------------------------------
     def paintEvent(self, event):
-        """统一绘制主窗口的 1px 外框（普通窗口状态）。
+        """不要在这里画窗口外框。
 
-        以前靠"窗口边距 1px + QMainWindow 背景色"来当外框，在 150% DPI 下
-        这个 1px 会被舍入成不同的物理像素数（左边 3px、上边 2px），
-        看起来就是"最左边没对齐"。这里改成窗口自己画：
-        四边用同一条抗锯齿直线，物理像素数必然一致。
+        曾经在这里用 drawRect 画过一圈 1px 边框，问题是：
+          · 它压在 centralWidget(_RootSurface) 之上，与 _RootSurface 自己
+            的边缘、以及 QTabWidget::pane 的 1px 边框**叠在一起**；
+          · 绘制时没关抗锯齿，1px 在 150% DPI 下会被摊成 2~3 个半透明像素；
+          · 菜单弹出/关闭时主窗口会整体重绘，这圈叠加边界的渲染色随之变化，
+            看起来就是"左侧那一条整体往下挪了 1~2 像素"（用户实测）。
+        外框统一由 _RootSurface + QSS 负责，这里只调用基类。
         """
         super().paintEvent(event)
-        try:
-            if self.isMaximized():
-                return          # 最大化贴满屏幕，不画外框
-            p = QPainter(self)
-            p.setPen(QPen(qcolor(C['BORDER_LT']), 1))
-            r = self.rect().adjusted(0, 0, -1, -1)
-            p.drawRect(r)
-            p.end()
-        except Exception:
-            pass
 
     def _build_ui(self):
         # 注意：窗口必须保持**不透明**。之前为了自绘圆角把它设成
@@ -7711,7 +7889,7 @@ class YouBoardApp(QMainWindow):
         central = _RootSurface(self)
         central.setObjectName("rootSurface")
         self.setCentralWidget(central)
-        self._bg_label = QLabel(central)
+        self._bg_label = _BackgroundLabel(central)
         self._bg_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         # 注意：不能用 setScaledContents（那是"不管比例强行拉伸"，会把背景拉变形），
         # 缩放时改由 _scale_bg(smooth=False) 按比例重铺，见 resizeEvent
@@ -7791,13 +7969,23 @@ class YouBoardApp(QMainWindow):
         self._corner_bl = _CornerHandle(self, 'bl')
         self._bind_shortcuts()
 
+        # 最顶层外沿描边：盖在所有分段容器之上，标题栏 / 头部 / 标签栏 /
+        # 搜索区的横向分隔线不会在接缝处把最左边那条竖线咬出缺口。
+        self._frame_overlay = _FrameOverlay(central)
+        self._frame_overlay.setGeometry(central.rect())
+        self._frame_overlay.raise_()
+
     def _build_header(self, root):
-        header = QFrame()
+        # 底部分隔线不画在 QSS 里：1px 的 QSS 边框在 150% DPI 下会被
+        # 抗锯齿成一条半透明过渡像素，而它下面紧贴着会呼吸变亮的
+        # AmbientLightBar，两者叠在一起、亮度每帧变化 —— 看起来就是
+        # "这条横线上下跑、对不齐"（点「管理」重绘时最明显）。
+        # 改成整像素对齐的硬边线（下面 _HeaderFrame 自绘），边界永远不动。
+        header = _HeaderFrame()
         header.setStyleSheet(f"""
             QFrame {{
                 background: {surface_bg(glass_key='GLASS_HEADER')};
                 border: none;
-                border-bottom: 1px solid {C['BORDER']};
                 border-radius: 0;
             }}
             QLabel {{
@@ -7948,6 +8136,12 @@ class YouBoardApp(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if getattr(self, '_frame_overlay', None) is not None:
+            try:
+                self._frame_overlay.setGeometry(self.centralWidget().rect())
+                self._frame_overlay.raise_()
+            except Exception:
+                pass
         self._record_window_state()
         self._schedule_state_save()
         # 窗口大小变化时同步标题栏的最大化/还原图标
@@ -8086,6 +8280,22 @@ class YouBoardApp(QMainWindow):
 
     def changeEvent(self, event):
         super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange:
+            try:
+                print("[ACT] active=%s" % self.isActiveWindow(), flush=True)
+                self._geo_snapshot("activation")
+                _tabs = getattr(self, "_tabs", None)
+                if _tabs is not None:
+                    _cur = _tabs.currentWidget()
+                    if _cur is not None:
+                        _tbl = _cur.findChild(QTableWidget)
+                        if _tbl is not None:
+                            _rh = _tbl.rowHeight(0) if _tbl.rowCount() else -1
+                            print("[ACT] table y=%d row0_y=%d rowH=%d"
+                                  % (_tbl.y(), _tbl.rowViewportPosition(0), _rh),
+                                  flush=True)
+            except Exception as _ex:
+                print("act probe err:", _ex, flush=True)
         if event.type() == QEvent.Type.WindowStateChange:
             if hasattr(self, '_title_bar'):
                 self._title_bar.update_max_btn()
@@ -8215,6 +8425,31 @@ class YouBoardApp(QMainWindow):
 
     def eventFilter(self, obj, event):
         et = event.type()
+        # 搜索框失焦/获焦时，它的 1px 蓝色焦点边框在圆角处会留下 1~2px 残影
+        # （点「管理」菜单让搜索框失焦时最明显：左边缘会出现一小块蓝色断点）。
+        # 焦点切换后把标签页与所在容器整块重绘一次，清掉残留。
+        if et in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+            try:
+                _search_edits = getattr(self, "_search_edits", {}) or {}
+                if any(obj is _e for _e in _search_edits.values()):
+                    _tabs = getattr(self, "_tabs", None)
+                    if _tabs is not None:
+                        _tabs.update()
+                        try:
+                            _tabs.tabBar().update()
+                        except Exception:
+                            pass
+                    _parent = obj.parentWidget()
+                    if _parent is not None:
+                        _parent.update()
+                    # 焦点边框是自绘圆角，局部 update 偶尔会留下 1~2px 残影；
+                    # 这里同步整窗重绘一次（只在焦点切换时发生），彻底清干净。
+                    self.repaint()
+                    _central = self.centralWidget()
+                    if _central is not None:
+                        _central.repaint()
+            except Exception:
+                pass
         # 记录"最后一次用户操作"：空闲久了再回收工作集，不影响正在用的手感
         if et in (QEvent.Type.MouseButtonPress, QEvent.Type.KeyPress,
                   QEvent.Type.Wheel, QEvent.Type.MouseMove,
@@ -10378,8 +10613,42 @@ class YouBoardApp(QMainWindow):
     # ------------------------------------------------------------------
     # Manage menu (header)
     # ------------------------------------------------------------------
+    def _geo_snapshot(self, tag):
+        try:
+            c = self.centralWidget()
+            rm = c.layout().contentsMargins()
+            tabs = getattr(self, "_tabs", None)
+            lines = [f"[GEO {tag}] win={self.geometry()} central={c.geometry()} "
+                     f"rootM=({rm.left()},{rm.top()},{rm.right()},{rm.bottom()}) "
+                     f"flush={getattr(self,'_flush',None)}"]
+            for i, lay in enumerate(getattr(self, "_tab_layouts", [])):
+                m = lay.contentsMargins()
+                lines.append(f"  tab[{i}] M=({m.left()},{m.top()},{m.right()},{m.bottom()}) "
+                             f"spacing={lay.spacing()}")
+            if tabs is not None:
+                cur = tabs.currentWidget()
+                if cur is not None:
+                    lines.append(f"  currentTab={cur.geometry()}")
+                    ch = cur.findChildren(QWidget)
+                    if ch:
+                        lines.append(f"  firstChild={ch[0].geometry()} y={ch[0].y()}")
+            print("\n".join(lines), flush=True)
+        except Exception as e:
+            print("geo probe err:", e, flush=True)
+
     def _show_manage_menu(self):
-        menu = _RoundMenu(self)
+        self._geo_snapshot("before")
+        # 独立顶层浮层：不挂到主窗口的父子层级里。
+        # 以前 _RoundMenu(self) 是主窗的子对象，弹层显示时 Qt 会对父窗口做
+        # reparent / 布局激活处理；在部分机器上这会引发主窗客户区 1~2px 的
+        # 重排（用户实测：点「管理」后左侧整列下移）。改成无父级后，菜单
+        # 只是一个独立 Popup 窗口，从结构上不可能触发主窗布局重算。
+        menu = _RoundMenu(None)
+        try:
+            menu.setStyleSheet(self.styleSheet())
+            menu.setFont(self.font())
+        except Exception:
+            pass
         menu.addAction(tr("m_refresh"), self._refresh_all)
         menu.addSeparator()
         if self._active_type != "all":
@@ -10392,7 +10661,9 @@ class YouBoardApp(QMainWindow):
         menu.addSeparator()
         menu.addAction(tr("m_clear_all"), self._clear_all)
         btn = self._manage_btn
+        QTimer.singleShot(80, lambda: self._geo_snapshot("menu-open"))
         menu.exec(btn.mapToGlobal(QPoint(0, btn.height())))
+        self._geo_snapshot("after")
 
     # ------------------------------------------------------------------
     # Monitor integration
@@ -10734,6 +11005,16 @@ class YouBoardApp(QMainWindow):
             surface = self.centralWidget()
             if isinstance(surface, _RootSurface):
                 surface.set_radius(0)      # 面板铺满，圆角交给系统
+            # 最大化贴边时不画外框；普通窗口四边统一描边（画在背景层上，
+            # 不会被 centralWidget / 背景图盖掉）
+            if getattr(self, "_bg_label", None) is not None:
+                self._bg_label.set_border(not maxed)
+            if getattr(self, "_frame_overlay", None) is not None:
+                self._frame_overlay.set_border(not maxed)
+                try:
+                    self._frame_overlay.raise_()
+                except Exception:
+                    pass
         except Exception:
             pass
         # DWM 客户区边框：最大化时关掉（否则四边各留 1px 边框圈）
@@ -11048,6 +11329,25 @@ class YouBoardApp(QMainWindow):
         except Exception:
             return False
 
+    @staticmethod
+    def _rect_is_fullscreen(geo):
+        """严格判定：矩形是否**完全等于**屏幕可用区（最大化）。
+
+        只用于 UI 状态（标题栏图标）。不要用 _rect_is_maximized：那条规则
+        带着"宽度铺满 + 高度 85% 以上"的宽松兜底，用来清洗启动时的脏配置
+        没问题，但拿它判断当前窗口状态会把"从最大化拖出来、仍然很大"的
+        普通窗口误判成最大化（用户实测：拖到 1707×865，图标一直不回来）。
+        """
+        try:
+            screen = QApplication.screenAt(geo.center())
+            if screen is None:
+                screen = QApplication.primaryScreen()
+            avail = screen.availableGeometry()
+            return (abs(geo.width() - avail.width()) <= 2
+                    and abs(geo.height() - avail.height()) <= 2)
+        except Exception:
+            return False
+
     def _is_window_maximized(self):
         """窗口是否处于最大化。
 
@@ -11064,18 +11364,28 @@ class YouBoardApp(QMainWindow):
             # 它强行改成 False，结果标记一旦残留，标题栏就以为窗口没最大化，
             # 点最大化按钮毫无反应（用户实测）。需要抑制的是
             # _apply_max_state 的副作用，不是这个查询本身。
-            key = (bool(self.isMaximized()), self.geometry().getRect())
+            key = (bool(self.isMaximized()), self.geometry().getRect(),
+                   bool(getattr(self, "_user_normal_state", False)))
             cached = getattr(self, "_max_state_cache", None)
             if cached is not None and cached[0] == key:
                 return cached[1]
-            result = bool(self.isMaximized()
-                          or self._rect_is_maximized(self.geometry()))
+            if bool(self.isMaximized()):
+                # 系统/按钮真正最大化时，清掉"用户已还原"标记
+                self._user_normal_state = False
+                result = True
+            elif getattr(self, "_user_normal_state", False):
+                # 用户手动还原过：不再用几何兜底，直到再次真正最大化
+                result = False
+            else:
+                # 只认"完全等于屏幕可用区"的几何兜底
+                result = bool(self._rect_is_fullscreen(self.geometry()))
             self._max_state_cache = (key, result)
             return result
         except Exception:
             try:
                 return bool(self.isMaximized()
-                            or self._rect_is_maximized(self.geometry()))
+                            or (not getattr(self, "_user_normal_state", False)
+                                and self._rect_is_fullscreen(self.geometry())))
             except Exception:
                 return False
 
@@ -11112,6 +11422,7 @@ class YouBoardApp(QMainWindow):
             pass
         self._max_state_cache = None
         self._corner_state = None
+        self._user_normal_state = False
         try:
             self._flush = True
             self._apply_max_state_immediate(True)
@@ -11142,6 +11453,9 @@ class YouBoardApp(QMainWindow):
         设回记住的普通大小，否则窗口看着"还原了却还铺满屏幕"——拖上边缘时
         就是一边满屏一边被 setGeometry 缩小，来回打架。
         """
+        # 用户已经主动还原：之后即使几何仍然"又宽又高"，也不能再判成最大化。
+        # 这是"拖出最大化后图标还是还原图标"的直接修复。
+        self._user_normal_state = True
         restored = False
         try:
             if IS_WIN:
