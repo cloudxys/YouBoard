@@ -151,14 +151,19 @@ def _load_or_create_key():
 
 
 def _encrypt_data(raw):
-    """加密字节串；未启用加密或加密失败时原样返回。"""
-    if not _HAS_FERNET or not raw:
+    """加密字节串。3.3.10：加密不可用/失败时抛 RuntimeError，绝不退回明文。
+
+    以前这里 except: return raw —— 加密一失败（缺 cryptography / 密钥写不了）
+    历史就被静默明文写盘。现在由保存方接住：这次不写，历史文件保持原样。
+    """
+    if not raw:
         return raw
+    if not _HAS_FERNET:
+        raise RuntimeError("cryptography is unavailable")
     try:
         return Fernet(_load_or_create_key()).encrypt(raw)
-    except Exception:
-        return raw
-
+    except Exception as ex:
+        raise RuntimeError("history encryption failed: %s" % ex)
 
 def _decrypt_data(blob):
     """解密字节串；旧版明文内容（非 gAAAA 开头）原样返回。"""
@@ -1295,11 +1300,16 @@ class VaultStore:
         if not isinstance(item, dict):
             return None
 
-        def field(key, limit=MAX_VAULT_FIELD_LEN):
+        def field(key, limit=MAX_VAULT_FIELD_LEN, keep_ws=False):
             val = item.get(key, "")
             if val is None:
                 val = ""
-            return str(val).strip()[:limit]
+            text = str(val)
+            if not keep_ws:
+                text = text.strip()
+            if limit is not None:
+                text = text[:limit]
+            return text
 
         now = datetime.now().isoformat(timespec="seconds")
         kind = str(item.get("type") or "")
@@ -1325,12 +1335,14 @@ class VaultStore:
                     "created": str(item.get("created") or now),
                     "updated": str(item.get("updated") or now)}
 
-        content = field("content")
+        # 3.3.10：正文不再截断 / 去首尾空白。原 4096 上限会把超过的密库正文
+        # 静默截断，而「移入密库」成功后界面还会删掉历史原件 → 真的丢数据。
+        content = field("content", limit=None, keep_ws=True)
         name = field("name", 200)
         paths = [str(p) for p in (item.get("paths") or [])
                  if str(p or "").strip()][:50]
         image = os.path.basename(str(item.get("image") or ""))
-        if kind in ("text", "url") and not content:
+        if kind in ("text", "url") and not content.strip():
             return None
         if kind == "image" and not image:
             return None
@@ -1468,7 +1480,12 @@ class VaultStore:
             return False
         salt = os.urandom(16)
         key = derive_vault_key(password, salt)
-        self._rekey_files(None, key)
+        # 3.3.10：换钥匙失败就整体放弃（原先逐文件 try/except continue，
+        # 单张图片写失败也照样报“设好了”，原图仍是明文或新旧钥混用）。
+        if not self._rekey_files(None, key):
+            return False
+        prev_state = (self._protected, self._locked, dict(self._meta),
+                      _VAULT_SESSION.get("key"))
         self._protected = True
         self._locked = False
         self._meta = {
@@ -1477,7 +1494,12 @@ class VaultStore:
             "check": _vault_token_text(Fernet(key).encrypt(b"youboard-vault")),
         }
         _VAULT_SESSION["key"] = key
-        return bool(self._save())
+        if not self._save():
+            self._rekey_files(key, None)
+            (self._protected, self._locked, self._meta,
+             _VAULT_SESSION["key"]) = prev_state
+            return False
+        return True
 
     def change_master_password(self, old_password, new_password):
         """换主密码；new_password 为空 = 取消主密码（改回 youboard.key 加密）。"""
@@ -1494,7 +1516,9 @@ class VaultStore:
             return False
         salt = os.urandom(16)
         new_key = derive_vault_key(new_password, salt)
-        self._rekey_files(old_key, new_key)
+        if not self._rekey_files(old_key, new_key):
+            return False
+        prev_meta = dict(self._meta)
         self._meta = {
             "salt": base64.b64encode(salt).decode("ascii"),
             "iter": VAULT_KDF_ITER,
@@ -1503,7 +1527,12 @@ class VaultStore:
         }
         _VAULT_SESSION["key"] = new_key
         self._wrong_password = False
-        return bool(self._save())
+        if not self._save():
+            self._rekey_files(new_key, old_key)
+            self._meta = prev_meta
+            _VAULT_SESSION["key"] = old_key
+            return False
+        return True
 
     def remove_master_password(self, password):
         """取消主密码：图片解回明文、清单改回 youboard.key 加密。"""
@@ -1526,39 +1555,65 @@ class VaultStore:
 
     def _drop_master_password(self, old_key):
         """取消主密码的公共部分：图片解回明文、清单改回 youboard.key 加密。"""
-        self._rekey_files(old_key, None)
+        if not self._rekey_files(old_key, None):
+            return False
+        prev_meta = dict(self._meta)
         self._protected = False
         self._locked = False
         self._meta = {}
         _VAULT_SESSION["key"] = None
         self._wrong_password = False
-        return bool(self._save())
+        if not self._save():
+            self._rekey_files(None, old_key)
+            self._protected = True
+            self._meta = prev_meta
+            _VAULT_SESSION["key"] = old_key
+            return False
+        return True
 
     def _rekey_files(self, old_key, new_key):
-        """vault_files/ 里的图片跟着换钥匙（None = 明文存放）。"""
+        """vault_files/ 里的图片跟着换钥匙（None = 明文存放）。返回是否全部成功。
+
+        3.3.10：先全部算好、再一起写；任何一步失败就把已写的还原并返回 False。
+        以前逐文件 except: continue，失败也会把主密码设成"已启用"，留下
+        清单已加密、图片仍是明文（或新旧钥匙混用）的半吊子状态。
+        """
         try:
-            names = os.listdir(VAULT_FILES_DIR)
+            names = [n for n in os.listdir(VAULT_FILES_DIR)
+                     if os.path.isfile(os.path.join(VAULT_FILES_DIR, n))]
         except OSError:
-            return
-        for name in names:
-            path = os.path.join(VAULT_FILES_DIR, name)
-            if not os.path.isfile(path):
-                continue
-            try:
-                with open(path, "rb") as f:
-                    blob = f.read()
+            return True
+        originals = {}
+        new_blobs = {}
+        try:
+            for name in names:
+                path = os.path.join(VAULT_FILES_DIR, name)
+                with open(path, "rb") as fh:
+                    blob = fh.read()
                 if blob.startswith(_VAULT_MAGIC):
                     if old_key is None:
-                        continue            # 不知道旧钥匙，别把人家文件弄坏
+                        return False        # 不知道旧钥匙，不能假装换好了
                     data = Fernet(old_key).decrypt(blob)
                 else:
                     data = blob
-                if new_key is None:
-                    _atomic_write(path, data)
-                else:
-                    _atomic_write(path, Fernet(new_key).encrypt(data))
-            except Exception:
-                continue
+                originals[path] = blob
+                new_blobs[path] = (data if new_key is None
+                                   else Fernet(new_key).encrypt(data))
+        except Exception:
+            return False
+        written = []
+        try:
+            for path, blob in new_blobs.items():
+                _atomic_write(path, blob)
+                written.append(path)
+        except Exception:
+            for path in written:
+                try:
+                    _atomic_write(path, originals[path])
+                except Exception:
+                    pass
+            return False
+        return True
 
     def _save(self):
         """加密后原子落盘；返回是否写成功（失败时内存里的改动仍然生效）。"""
@@ -1585,7 +1640,7 @@ class VaultStore:
             else:
                 _atomic_write(self.path, _encrypt_data(raw))
             return True
-        except (IOError, OSError, TypeError, ValueError):
+        except (IOError, OSError, TypeError, ValueError, RuntimeError):
             return False
 
     def flush(self):
@@ -1687,7 +1742,14 @@ class VaultStore:
             return None
         with self._lock:
             self._entries.append(entry)
-        self._save()
+        if not self._save():
+            # 3.3.10：写盘失败不能算成功——调用方（移入密库）会按返回值删原件
+            with self._lock:
+                try:
+                    self._entries.remove(entry)
+                except ValueError:
+                    pass
+            return None
         return dict(entry)
 
     def add_text(self, content, name=""):
@@ -1704,7 +1766,9 @@ class VaultStore:
         if self.is_locked():
             return False
         changed = False
+        backup = None
         with self._lock:
+            backup = copy.deepcopy(self._entries)
             for entry in self._entries:
                 if entry.get("id") != uid:
                     continue
@@ -1712,8 +1776,10 @@ class VaultStore:
                 entry["updated"] = datetime.now().isoformat(timespec="seconds")
                 changed = True
                 break
-        if changed:
-            self._save()
+        if changed and not self._save():
+            with self._lock:
+                self._entries = backup
+            return False
         return changed
 
     def update(self, uid, content=None, name=None):
@@ -1721,7 +1787,9 @@ class VaultStore:
         if self.is_locked():
             return False
         changed = False
+        backup = None
         with self._lock:
+            backup = copy.deepcopy(self._entries)
             for entry in self._entries:
                 if entry.get("id") != uid:
                     continue
@@ -1731,7 +1799,8 @@ class VaultStore:
                     body = str(content)
                     if not body.strip():
                         return False
-                    entry["content"] = body[:MAX_VAULT_FIELD_LEN]
+                    # 3.3.10：正文不再截到 4096 字（静默丢内容）
+                    entry["content"] = body
                     entry["type"] = ("url" if (len(body.splitlines()) == 1
                                                and URL_PATTERN.fullmatch(
                                                    body.strip()))
@@ -1739,8 +1808,10 @@ class VaultStore:
                 entry["updated"] = datetime.now().isoformat(timespec="seconds")
                 changed = True
                 break
-        if changed:
-            self._save()
+        if changed and not self._save():
+            with self._lock:
+                self._entries = backup
+            return False
         return changed
 
     def delete(self, uid):
@@ -1750,6 +1821,7 @@ class VaultStore:
         image = ""
         removed = False
         with self._lock:
+            backup = copy.deepcopy(self._entries)
             keep = []
             for entry in self._entries:
                 if entry.get("id") == uid:
@@ -1760,7 +1832,10 @@ class VaultStore:
             self._entries = keep
         if not removed:
             return False
-        self._save()
+        if not self._save():
+            with self._lock:
+                self._entries = backup
+            return False
         if image:
             try:
                 path = os.path.join(VAULT_FILES_DIR, os.path.basename(image))
@@ -1768,7 +1843,7 @@ class VaultStore:
                     os.remove(path)
             except OSError:
                 pass
-        return removed
+        return True
 
     def wipe(self):
         """清空密库（记录 + 图片文件 + 主密码）：忘记主密码时唯一出路。"""
@@ -1804,6 +1879,9 @@ class ClipboardStore:
         self._snapshots = None            # 懒加载：首次访问时才读盘，降低常驻内存
         self._lock = threading.Lock()
         self._self_copy_time = 0.0      # 应用内复制时间戳（防重复收录）
+        self._self_copy_sig = None      # 3.3.10：自复制窗口里首次看到的剪贴板摘要
+        self._load_failed = False       # 3.3.10：历史读取失败 → 保护原件、暂停覆盖
+        self._load_error = ""
         # 写盘防抖 + 后台落盘：避免每次复制都同步重写整份历史
         self._save_timer = None
         self._save_timer_lock = threading.Lock()
@@ -1815,6 +1893,7 @@ class ClipboardStore:
     def mark_self_copy(self):
         """标记应用内复制，监控线程在短时间窗口内跳过剪贴板变化。"""
         self._self_copy_time = time.time()
+        self._self_copy_sig = None      # 3.3.10：还不知道这次写进去的内容，等监控第一次看到时记下
 
     def is_self_copy(self, window=2.0):
         """判断当前剪贴板变化是否由应用内复制触发。"""
@@ -1837,7 +1916,14 @@ class ClipboardStore:
             with open(self.path, "rb") as f:
                 raw = _decrypt_data(f.read())
             data = json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError, IOError, OSError):
+            if not isinstance(data, dict):
+                raise ValueError("history root is not a JSON object")
+        except Exception as ex:
+            # 3.3.10：读不出来 ≠ 没有历史。以前这里直接 return（空分类），
+            # 退出时 flush 再把原文件覆盖成空历史。现在：原文件原地不动，
+            # 暂停所有自动写盘（_save_now 检查 _load_failed），并让界面提示。
+            self._load_failed = True
+            self._load_error = str(ex)[:200]
             return
 
         version = data.get("version", 1)
@@ -1854,6 +1940,10 @@ class ClipboardStore:
             self._save_now()
             return
 
+        if not isinstance(data.get("categories"), dict):
+            self._load_failed = True
+            self._load_error = "missing categories"
+            return
         cats = data.get("categories", {})
         self.categories = {
             "text":  cats.get("text",  {"pinned": [], "entries": []}),
@@ -1866,6 +1956,9 @@ class ClipboardStore:
 
     def _save(self):
         """请求落盘：防抖合并 + 后台线程写，界面线程不再被加密写盘阻塞。"""
+        if self._load_failed:
+            # 3.3.10：原历史读不出来时，绝不能用空分类把它覆盖掉
+            return
         self._dirty = True
         with self._save_timer_lock:
             if self._save_timer is not None:
@@ -1884,6 +1977,8 @@ class ClipboardStore:
 
     def _save_now(self):
         """立即落盘（内部方法，可在任意线程调用）。"""
+        if self._load_failed:
+            return
         with self._save_lock:
             try:
                 with self._lock:
@@ -1894,7 +1989,7 @@ class ClipboardStore:
                 data = _encrypt_data(raw)
                 _atomic_write(self.path, data)
                 self._dirty = False
-            except (IOError, OSError, TypeError, ValueError):
+            except (IOError, OSError, TypeError, ValueError, RuntimeError):
                 pass
 
     def flush(self):
@@ -1907,6 +2002,10 @@ class ClipboardStore:
                     pass
                 self._save_timer = None
         self._save_now()
+
+    def load_failed(self):
+        """启动时历史文件读取失败（原文件受保护，自动写盘已暂停）。"""
+        return bool(self._load_failed)
 
     def _migrate_large_content(self):
         """历史迁移：把超大文本正文搬到 content/，历史里只留头部 + 引用。"""
@@ -1955,7 +2054,7 @@ class ClipboardStore:
             raw = json.dumps(self._snapshots,
                              ensure_ascii=False, indent=2).encode("utf-8")
             _atomic_write(self.snapshots_path, _encrypt_data(raw))
-        except (IOError, OSError):
+        except (IOError, OSError, RuntimeError):
             pass
 
     def _ensure_snapshots(self):
@@ -1974,6 +2073,45 @@ class ClipboardStore:
         self._ensure_snapshots().append(snap)
         self._save_snapshots()
         return snap
+
+    def scrub_snapshots_hash(self, entry_hash):
+        """3.3.10：把一条记录（移入密库的原文）从所有历史快照里清掉。
+
+        以前「移入密库」只删当前分类，旧快照仍带着原文——恢复快照 /
+        云同步（export_history 带着 snapshots）会把密库内容再漏出去。
+        返回被清掉的快照条目数。
+        """
+        if not entry_hash:
+            return 0
+        self._ensure_snapshots()
+        removed = 0
+        for snap in self._snapshots:
+            state = snap.get("state") or {}
+            if not isinstance(state, dict):
+                continue
+            for cat in state.values():
+                if not isinstance(cat, dict):
+                    continue
+                for lst in ("pinned", "entries"):
+                    arr = cat.get(lst) or []
+                    kept = [e for e in arr if e.get("hash") != entry_hash]
+                    if len(kept) != len(arr):
+                        removed += len(arr) - len(kept)
+                        cat[lst] = kept
+        if removed:
+            self._save_snapshots()
+        return removed
+
+    def move_to_vault(self, entry_hash):
+        """3.3.10：把一条记录"移入密库"后从剪贴板历史挪走。
+
+        当前分类删掉 + 所有历史快照里同 hash 的原文一起清掉（否则恢复快照 /
+        云同步会把已进密库的原文再漏出去）。返回删除的当前记录数。
+        """
+        if not entry_hash:
+            return 0
+        self.scrub_snapshots_hash(entry_hash)
+        return self.delete_many([entry_hash])
 
     def get_snapshots(self):
         return list(self._ensure_snapshots())
@@ -2011,8 +2149,13 @@ class ClipboardStore:
 
     @staticmethod
     def _image_hash(pil_image):
-        raw = pil_image.convert("RGB").tobytes()
-        return hashlib.sha256(raw).hexdigest()
+        # 3.3.10：宽高和 RGBA 像素一起算摘要（原只 hash RGB 字节：10x20 与
+        # 20x10 纯色图会撞 hash 被误去重，透明通道也被 convert("RGB") 丢掉）
+        rgba = pil_image.convert("RGBA")
+        h = hashlib.sha256()
+        h.update((str(rgba.width) + "x" + str(rgba.height) + chr(0)).encode("ascii"))
+        h.update(rgba.tobytes())
+        return h.hexdigest()
 
     @staticmethod
     def _files_hash(file_paths):
@@ -2021,9 +2164,30 @@ class ClipboardStore:
 
     # ---- add entries (no auto-snapshot — monitor calls these) ----
 
+    def _insert_fresh_locked(self, cat, entry):
+        """把一条新记录放进分类：置顶列表 + 普通列表一起按 hash 去重（3.3.10）。
+
+        以前只从 entries 里删同 hash 的，置顶里的那条不动 → 置顶 A、复制 B、
+        再复制 A 会出现两条 A。原来在置顶里的仍留在置顶（标签 / 收藏由
+        调用方先 _carry_meta_locked 继承）。
+        """
+        h = entry["hash"]
+        was_pinned = any(e.get("hash") == h for e in (cat.get("pinned") or []))
+        for name in ("pinned", "entries"):
+            cat[name] = [e for e in (cat.get(name) or [])
+                         if e.get("hash") != h]
+        if was_pinned:
+            cat["pinned"].insert(0, entry)
+        else:
+            cat["entries"].insert(0, entry)
+        if self.max_entries and len(cat["entries"]) > self.max_entries:
+            cat["entries"] = cat["entries"][:self.max_entries]
+
     def add_text(self, text):
-        text = text.strip()
-        if not text:
+        # 3.3.10：首尾空白是正文的一部分（代码缩进 / 结尾换行）——只拿 strip 判空，
+        # 存储 / 摘要 / 回贴都用原文，不再把 "    code\n" 存成 "code"。
+        text = str(text)
+        if not text.strip():
             return False
         # 「预览形态」的文本不入库：内容预览列会把换行写成 " ⏎ "、超长还会截断加 …，
         # 这种文字如果被复制、又被收录，就会和原文形成一条"重复记录"。
@@ -2046,10 +2210,7 @@ class ClipboardStore:
         with self._lock:
             cat = self.categories["text"]
             self._carry_meta_locked(entry, h)
-            cat["entries"] = [e for e in cat["entries"] if e["hash"] != h]
-            cat["entries"].insert(0, entry)
-            if self.max_entries and len(cat["entries"]) > self.max_entries:
-                cat["entries"] = cat["entries"][:self.max_entries]
+            self._insert_fresh_locked(cat, entry)
             self._save()
         return True
 
@@ -2089,10 +2250,7 @@ class ClipboardStore:
             }
             # 重新复制同一张图时，先继承旧记录的标签 / 收藏，再替换
             self._carry_meta_locked(new_entry, image_hash)
-            cat["entries"] = [e for e in cat["entries"] if e["hash"] != image_hash]
-            cat["entries"].insert(0, new_entry)
-            if self.max_entries and len(cat["entries"]) > self.max_entries:
-                cat["entries"] = cat["entries"][:self.max_entries]
+            self._insert_fresh_locked(cat, new_entry)
             self._save()
         return True
 
@@ -2115,10 +2273,7 @@ class ClipboardStore:
                 "timestamp": datetime.now().isoformat(),
             }
             self._carry_meta_locked(new_entry, files_hash)
-            cat["entries"] = [e for e in cat["entries"] if e["hash"] != files_hash]
-            cat["entries"].insert(0, new_entry)
-            if self.max_entries and len(cat["entries"]) > self.max_entries:
-                cat["entries"] = cat["entries"][:self.max_entries]
+            self._insert_fresh_locked(cat, new_entry)
             self._save()
         return True
 
@@ -2172,10 +2327,7 @@ class ClipboardStore:
                 "timestamp": datetime.now().isoformat(), "length": len(url),
             }
             self._carry_meta_locked(new_entry, h)
-            cat["entries"] = [e for e in cat["entries"] if e["hash"] != h]
-            cat["entries"].insert(0, new_entry)
-            if self.max_entries and len(cat["entries"]) > self.max_entries:
-                cat["entries"] = cat["entries"][:self.max_entries]
+            self._insert_fresh_locked(cat, new_entry)
             self._save()
         return True
 
@@ -2457,11 +2609,102 @@ class ClipboardStore:
     def get_recent(self, n=20):
         return self.get_all()[:n]
 
+    @staticmethod
+    def _sync_state_entries(state):
+        """遍历一份分类状态（categories 或快照 state）里的所有条目。"""
+        if not isinstance(state, dict):
+            return
+        for cat in state.values():
+            if not isinstance(cat, dict):
+                continue
+            for lst in ("pinned", "entries"):
+                for entry in (cat.get(lst) or []):
+                    if isinstance(entry, dict):
+                        yield entry
+
     def export_history(self):
-        """导出完整历史（分类 + 快照）的深拷贝，供云同步打包。"""
+        """导出完整历史（分类 + 快照）的深拷贝，供云同步打包。
+
+        3.3.10：把外置正文和图片也带上。以前只带 content_ref / filename
+        （"引用"），换设备后长文只剩前 4096 字预览、图片只是个空壳文件名。
+        导出副本里：有 content_ref 的 content 换成全文；图片条目附加
+        _sync_image_b64 / _sync_thumb_b64，merge_history 收到后会写到本机
+        并删掉这些临时键。同步包整体仍用同步密码加密。
+        """
+        import base64 as _b64
         with self._lock:
-            return (copy.deepcopy(self.categories),
-                    copy.deepcopy(self._ensure_snapshots()))
+            cats = copy.deepcopy(self.categories)
+            snaps = copy.deepcopy(self._ensure_snapshots())
+        states = [cats] + [s.get("state") or {} for s in snaps
+                           if isinstance(s, dict)]
+        for state in states:
+            for entry in self._sync_state_entries(state):
+                if entry.get("content_ref"):
+                    body = entry_full_text(entry)
+                    if body:
+                        entry["content"] = body
+                if entry.get("type") == "image":
+                    fn = str(entry.get("filename") or "")
+                    if not fn:
+                        continue
+                    base = os.path.dirname(self.path)
+                    main_path = os.path.join(base, fn)
+                    try:
+                        if os.path.exists(main_path):
+                            with open(main_path, "rb") as fh:
+                                entry["_sync_image_b64"] = _b64.b64encode(
+                                    fh.read()).decode("ascii")
+                        thumb = os.path.join(
+                            os.path.dirname(main_path),
+                            "thumb_" + os.path.basename(main_path))
+                        if os.path.exists(thumb):
+                            with open(thumb, "rb") as fh:
+                                entry["_sync_thumb_b64"] = _b64.b64encode(
+                                    fh.read()).decode("ascii")
+                    except OSError:
+                        pass
+        return cats, snaps
+
+    def _hydrate_sync_assets(self, state):
+        """把 export_history 带出来的正文 / 图片落到本机（原地修改 entries）。"""
+        try:
+            import base64 as _b64
+            for entry in self._sync_state_entries(state):
+                b64 = entry.pop("_sync_image_b64", None)
+                tb64 = entry.pop("_sync_thumb_b64", None)
+                if b64:
+                    fn = str(entry.get("filename") or "")
+                    if fn:
+                        base = os.path.dirname(self.path)
+                        main_path = os.path.join(base, fn)
+                        try:
+                            os.makedirs(os.path.dirname(main_path),
+                                        exist_ok=True)
+                            if not os.path.exists(main_path):
+                                _atomic_write(main_path, _b64.b64decode(b64))
+                            thumb = os.path.join(
+                                os.path.dirname(main_path),
+                                "thumb_" + os.path.basename(main_path))
+                            if tb64 and not os.path.exists(thumb):
+                                _atomic_write(thumb, _b64.b64decode(tb64))
+                        except Exception:
+                            pass
+                if entry.get("content_ref"):
+                    ref = str(entry.get("content_ref") or "")
+                    path = content_file_path(ref)
+                    if path and not os.path.exists(path):
+                        body = entry.get("content") or ""
+                        if body and len(body) >= LARGE_TEXT_THRESHOLD:
+                            nr = write_external_content(
+                                entry.get("hash") or self._text_hash(body),
+                                body)
+                            if nr:
+                                entry["content_ref"] = nr
+                                entry["content_external"] = True
+                                entry["content_size"] = len(body)
+                                entry["content"] = body[:CONTENT_HEAD_CHARS]
+        except Exception:
+            pass
 
     def merge_history(self, categories, snapshots=None):
         """合并云端历史：条目按 hash 去重（保留时间较新者），快照按 id 去重。"""
@@ -2515,6 +2758,11 @@ class ClipboardStore:
                 self._snapshots = sorted(by_id.values(),
                                          key=lambda x: x.get("time", "") or "",
                                          reverse=True)
+            # 3.3.10：云端带来的外置正文 / 图片落到本机（没有这一步，换设备后
+            # 长文只剩 4096 字预览、图片无法显示）
+            self._hydrate_sync_assets(self.categories)
+            for _snap in self._ensure_snapshots():
+                self._hydrate_sync_assets(_snap.get("state") or {})
             self._save_snapshots()
         self.flush()
         return True
@@ -3424,26 +3672,83 @@ class ClipboardMonitor(threading.Thread):
             return False
         return True
 
+    @staticmethod
+    def _clip_signature(ctype, data):
+        """剪贴板内容指纹：用来在自复制窗口里分辨"刚写进去的那份"还是新的外部复制。"""
+        try:
+            if ctype == "text":
+                return ("text", hashlib.sha256(
+                    str(data or "").encode("utf-8", "replace")).hexdigest())
+            if ctype == "image":
+                return ("image", ClipboardStore._image_hash(data))
+            if ctype == "file":
+                return ("file", ClipboardStore._files_hash(data or []))
+        except Exception:
+            return (str(ctype or ""), "")
+        return (str(ctype or ""), "")
+
+    def _apply_clip_baseline(self, ctype, data):
+        """把"已见内容"基线设置成给定的剪贴板内容；失败返回 False。"""
+        try:
+            if ctype == "text":
+                self._last_text = data
+                self._last_image_hash = ""
+                self._last_file_hash = ""
+            elif ctype == "image":
+                self._last_image_hash = self.store._image_hash(data)
+                self._last_text = ""
+                self._last_file_hash = ""
+            elif ctype == "file":
+                self._last_file_hash = (self.store._files_hash(data) if data else "")
+                self._last_text = ""
+                self._last_image_hash = ""
+            else:
+                self._last_text = ""
+                self._last_image_hash = ""
+                self._last_file_hash = ""
+        except Exception:
+            return False
+        return True
+
     def _process_clipboard(self):
         """读取一次剪贴板并收录新内容。返回 False 表示读取失败（供重试）。"""
         # 应用内复制（Enter / 按钮 / 密库 / AI 结果 / 扩展）触发的剪贴板变化不重复收录。
-        # 注意：这里不能直接 return —— 必须先把监控基线对齐到"刚复制出去的内容"，
-        # 否则基线停在复制前的旧值，之后任何一次剪贴板事件（别的程序、系统服务、
-        # 资源管理器都可能触发）都会把这条再收一遍，让它带新时间戳跳到最上面。
+        # 3.3.10：窗口改成「内容匹配」——窗口里第一次看到的内容算自复制（记下指纹、
+        # 对齐基线）；之后若出现不同内容，说明是用户又去别的软件复制了新的，必须正常收录。
+        # （以前整个 2 秒窗口一刀切跳过，会把窗口期内的外部复制吞掉。）
+        ctype = data = None
         if self.store.is_self_copy():
-            if not self._sync_baseline_from_clipboard():
-                return False      # 读不到就让上层重试，基线一定要补上
-            return True
+            try:
+                ctype, data = get_clipboard_content(self.store.known_file_names())
+            except Exception:
+                return False
+            if ctype is None:
+                return False
+            sig = self._clip_signature(ctype, data)
+            known = getattr(self.store, "_self_copy_sig", None)
+            if known is None:
+                self.store._self_copy_sig = sig
+                if not self._apply_clip_baseline(ctype, data):
+                    return False
+                return True
+            if sig == known:
+                if not self._apply_clip_baseline(ctype, data):
+                    return False
+                return True
+            # 窗口内出现了与刚写入内容不同的剪贴板 → 当作外部新复制，继续往下正常收录
+            self.store._self_copy_sig = None
         # 隐私免记录模式：敏感内容（如密码）不入库
         if getattr(self, "privacy_mode", False):
             return True
 
-        try:
-            ctype, data = get_clipboard_content(self.store.known_file_names())
-        except Exception:
-            return False
+        if ctype is None:
+            try:
+                ctype, data = get_clipboard_content(self.store.known_file_names())
+            except Exception:
+                return False
         if ctype is None:
             return False
+
 
         if ctype == "text":
             if data != self._last_text:

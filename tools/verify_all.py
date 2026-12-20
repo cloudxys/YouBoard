@@ -437,6 +437,237 @@ def test_core():
           merged_texts[3].get("content"))
 
 
+def test_review_fixes():
+    """3.3.10：GPT 3.3.9 代码审查（YouBoard-review.md）里 10 个问题的回归断言。"""
+    import youboard_core as yc
+    from unittest.mock import patch
+    from PIL import Image as _RImage
+    tmp = tempfile.mkdtemp(prefix="yb_review_")
+    yc.CONTENT_DIR = os.path.join(tmp, "content")
+    yc.IMAGES_DIR = os.path.join(tmp, "images")
+    yc.FILE_CACHE_DIR = os.path.join(tmp, "file_cache")
+    yc.KEY_FILE = os.path.join(tmp, "youboard.key")
+    yc.HISTORY_FILE = os.path.join(tmp, ".youboard.json")
+    yc.SNAPSHOTS_FILE = os.path.join(tmp, ".youboard_snapshots.json")
+    yc.CONFIG_FILE = os.path.join(tmp, "youboard_config.json")
+    yc.VAULT_FILE = os.path.join(tmp, "youboard_vault.json")
+    yc.VAULT_FILES_DIR = os.path.join(tmp, "vault_files")
+    os.makedirs(yc.IMAGES_DIR, exist_ok=True)
+
+    # 1) 密库不再 4096 截断；4095 / 4096 / 4097 与带空白都能逐字回读
+    vp = os.path.join(tmp, "vault_long.json")
+    vl = yc.VaultStore(path=vp)
+    _bodies = ["a" * 4095 + "尾", "b" * 4096 + "尾", "c" * 4097 + "尾",
+               "    缩进代码\n    return 1\n"]
+    for _i, _body in enumerate(_bodies):
+        _r = vl.add_text(_body)
+        check("review: vault long text accepted #%d" % _i, _r is not None)
+    _vl_read = yc.VaultStore(path=vp)
+    _saved = [e.get("content") for e in _vl_read.entries()]
+    check("review: vault long text verbatim after reload",
+          all(b in _saved for b in _bodies),
+          str([len(x or "") for x in _saved]))
+    _uid = _vl_read.entries()[-1]["id"]
+    check("review: vault update long text not truncated",
+          _vl_read.update(_uid, content="z" * 5000)
+          and yc.VaultStore(path=vp).get(_uid)["content"] == "z" * 5000)
+
+    # 2) 密库写盘失败：新增返回 None、回滚内存、不假装成功
+    vf = yc.VaultStore(path=os.path.join(tmp, "vault_fail.json"))
+    vf.add_text("keep-me")
+    _n0 = vf.count()
+    _uid0 = vf.entries()[0]["id"]
+    with patch.object(yc, "_atomic_write",
+                      side_effect=OSError("simulated disk failure")):
+        _fadd = vf.add_text("should-not-stick")
+        _fupd = vf.update(_uid0, content="changed")
+    check("review: vault save failure -> add returns None", _fadd is None)
+    check("review: vault save failure -> memory rolled back",
+          vf.count() == _n0 and vf.entries()[0]["content"] == "keep-me")
+    check("review: vault save failure -> update returns False", _fupd is False)
+
+    # 3) 移入密库：当前列表 + 旧快照 + 导出同步包都不再含原文
+    sm = yc.ClipboardStore(path=os.path.join(tmp, "vault_move.json"))
+    sm.snapshots_path = os.path.join(tmp, "vault_move_snaps.json")
+    _secret = "SAMPLE-VAULT-MOVE-016"
+    sm.add_text(_secret)
+    _hs = sm.get_all()[0]["hash"]
+    sm.save_snapshot("review: before pin")
+    sm.pin(_hs)
+    _vm = yc.VaultStore(path=os.path.join(tmp, "vault_move_v.json"))
+    if _vm.add_text(_secret):
+        sm.move_to_vault(_hs)
+    sm.flush()
+    _cats, _snaps = sm.export_history()
+    check("review: move-to-vault removes current list item",
+          all(e.get("content") != _secret for e in sm.get_all()))
+    check("review: move-to-vault scrubs old snapshots and export",
+          _secret not in json.dumps([_cats, _snaps], ensure_ascii=False))
+
+    # 4) 主密码换密事务：单张图片写失败 -> 返回 False、密库仍未设密码、原图仍明文
+    vr = yc.VaultStore(path=os.path.join(tmp, "vault_rekey.json"))
+    _src = os.path.join(tmp, "rekey_src.png")
+    _RImage.new("RGB", (9, 7), (1, 2, 3)).save(_src)
+    _iname = vr.store_image_file(_src)
+    vr.add(kind="image", image=_iname)
+    _target = os.path.join(yc.VAULT_FILES_DIR, _iname)
+    _orig_atomic = yc._atomic_write
+
+    def _fail_target(path, data):
+        if os.path.abspath(str(path)) == os.path.abspath(_target):
+            raise OSError("sim image write failure")
+        return _orig_atomic(path, data)
+
+    with patch.object(yc, "_atomic_write", side_effect=_fail_target):
+        _ok_set = vr.set_master_password("Test-Only-123456")
+    check("review: set_master_password fails when one image rekey fails",
+          _ok_set is False and not vr.is_protected())
+    check("review: failed rekey leaves the image plaintext",
+          os.path.exists(_target)
+          and open(_target, "rb").read() == open(_src, "rb").read())
+    check("review: retry set_master_password succeeds",
+          vr.set_master_password("Test-Only-123456") and vr.is_protected())
+    with open(_target, "rb") as _fh:
+        _enc_head = _fh.read(5)
+    check("review: image encrypted once set_master_password succeeds",
+          _enc_head == b"gAAAA")
+    with patch.object(yc, "_atomic_write", side_effect=_fail_target):
+        _ok_chg = vr.change_master_password("Test-Only-123456",
+                                             "OtherPass-789")
+    vr.lock()
+    check("review: failed change_master_password leaves old password valid",
+          _ok_chg is False and vr.unlock("Test-Only-123456"))
+    _img_e = next((e for e in vr.entries() if e.get("type") == "image"), None)
+    check("review: image readable after failed password change",
+          _img_e is not None and os.path.exists(yc.vault_image_path(_img_e)))
+
+    # 5) 读坏的历史文件：标记 load_failed，flush / 写入都不覆盖原件
+    badp = os.path.join(tmp, "damaged_history.json")
+    _orig_bad = b'{"version":2,'
+    with open(badp, "wb") as _fh:
+        _fh.write(_orig_bad)
+    bad = yc.ClipboardStore(path=badp)
+    check("review: damaged history flagged load_failed", bad.load_failed())
+    bad.add_text("should not overwrite")
+    bad.flush()
+    check("review: damaged history file left untouched",
+          open(badp, "rb").read() == _orig_bad)
+    check("review: normal new store is not load_failed",
+          not yc.ClipboardStore(path=os.path.join(
+              tmp, "normal_history.json")).load_failed())
+
+    # 6) 云同步资源：长文全文 + 图片 + 缩略图 跨目录完整恢复
+    ss = yc.ClipboardStore(path=os.path.join(tmp, "sync_src.json"))
+    ss.snapshots_path = os.path.join(tmp, "sync_src_snaps.json")
+    _big = ("S" * 300000) + "SYNC-TAIL"
+    ss.add_text(_big)
+    _rimg = _RImage.new("RGB", (13, 17), (9, 88, 177))
+    _rh = ss._image_hash(_rimg)
+    ss.add_image(_rimg, _rh, "sync-sample.png")
+    _scats, _ssnaps = ss.export_history()
+    _odir = os.path.join(tmp, "sync_other")
+    os.makedirs(_odir, exist_ok=True)
+    _other = yc.ClipboardStore(path=os.path.join(_odir, ".youboard.json"))
+    _other.snapshots_path = os.path.join(_odir, "snaps.json")
+    _keep_cd = yc.CONTENT_DIR
+    yc.CONTENT_DIR = os.path.join(_odir, "content")
+    try:
+        _other.merge_history(_scats, _ssnaps)
+        _big_e = next((e for e in _other.get_all()
+                       if e.get("content_ref")), None)
+        _big_back = _other.get_text(_big_e) if _big_e else ""
+        check("review: sync restores external long text in full",
+              _big_back == _big, "len=%d" % len(_big_back))
+        _im_e = next((e for e in _other.get_all()
+                      if e.get("type") == "image"), None)
+        _im_path = os.path.join(_odir, str((_im_e or {}).get("filename", "")))
+        check("review: sync restores image file",
+              bool(_im_e) and os.path.exists(_im_path)
+              and os.path.getsize(_im_path) > 0, _im_path)
+        _thumb_path = os.path.join(os.path.dirname(_im_path),
+                                   "thumb_" + os.path.basename(_im_path))
+        check("review: sync restores image thumbnail", os.path.exists(_thumb_path))
+        check("review: sync helper keys stripped after merge",
+              not any("_sync_image_b64" in e for e in _other.get_all()))
+    finally:
+        yc.CONTENT_DIR = _keep_cd
+
+    # 7) 置顶后再次复制：只留一条，仍置顶，标签 / 收藏保留
+    pd = yc.ClipboardStore(path=os.path.join(tmp, "pin_dedupe.json"))
+    pd.add_text("A")
+    ha = pd._text_hash("A")
+    pd.pin(ha)
+    pd.set_tags(ha, ["回归标签"])
+    pd.toggle_fav(ha)
+    pd.add_text("B")
+    pd.add_text("A")
+    _acount = sum(1 for e in pd.get_all() if e.get("content") == "A")
+    _aentry = next((e for e in pd.get_all() if e.get("content") == "A"), {})
+    check("review: pinned recopy keeps a single record", _acount == 1, str(_acount))
+    check("review: pinned recopy stays pinned",
+          any(e.get("hash") == ha for e in pd.categories["text"]["pinned"])
+          and all(e.get("hash") != ha for e in pd.categories["text"]["entries"]))
+    check("review: pinned recopy keeps tags and fav",
+          yc.entry_tags(_aentry) == ["回归标签"] and bool(_aentry.get("fav")))
+
+    # 8) 自复制窗口：窗口里的"外部新复制"仍要收录，窗口内容本身不重复收录
+    sc = yc.ClipboardStore(path=os.path.join(tmp, "selfcopy.json"))
+    sc.mark_self_copy()
+    _mon = yc.ClipboardMonitor(sc)
+    with patch.object(yc, "get_clipboard_content",
+                      side_effect=[("text", "internal"), ("text", "external")]):
+        _mon._process_clipboard()
+        _mon._process_clipboard()
+    _texts = [e.get("content") for e in sc.get_all()]
+    check("review: external copy inside the self-copy window is recorded",
+          "external" in _texts, str(_texts))
+    check("review: the self copy itself is not recorded", "internal" not in _texts)
+
+    # 9) 图片摘要包含宽高与透明度
+    _i1 = _RImage.new("RGB", (10, 20), "red")
+    _i2 = _RImage.new("RGB", (20, 10), "red")
+    _i3 = _RImage.new("RGBA", (4, 4), (255, 0, 0, 255))
+    _i4 = _RImage.new("RGBA", (4, 4), (255, 0, 0, 0))
+    check("review: image hash distinguishes dimensions",
+          sc._image_hash(_i1) != sc._image_hash(_i2))
+    check("review: image hash distinguishes alpha",
+          sc._image_hash(_i3) != sc._image_hash(_i4))
+    isc = yc.ClipboardStore(path=os.path.join(tmp, "img_hash.json"))
+    isc.add_image(_i1, isc._image_hash(_i1))
+    isc.add_image(_i2, isc._image_hash(_i2))
+    check("review: differently sized solid images save separately",
+          isc.count("image") == 2, str(isc.count("image")))
+
+    # 10) 文本首尾空白保留（只拿 strip 判空）
+    ws = yc.ClipboardStore(path=os.path.join(tmp, "whitespace.json"))
+    _code = "    code\n"
+    check("review: add_text keeps indentation and trailing newline",
+          ws.add_text(_code) and ws.get_all()[0].get("content") == _code)
+    check("review: whitespace text hash from raw content",
+          ws.get_all()[0].get("hash") == ws._text_hash(_code))
+    check("review: whitespace-only text still rejected",
+          ws.add_text("   \n\t ") is False)
+
+    # 11) 加密不可用时不退回明文写盘（3.3.10：_encrypt_data 失败改为抛错）
+    ef = yc.ClipboardStore(path=os.path.join(tmp, "enc_fail.json"))
+    ef.add_text("before-encryption-change")
+    ef.flush()
+    _enc_before = open(ef.path, "rb").read()
+    with patch.object(yc, "_HAS_FERNET", False):
+        ef.add_text("SECRET-PLAINTEXT-LEAK")
+        ef.flush()
+    _enc_after = open(ef.path, "rb").read()
+    check("review: encryption failure never silently writes plaintext",
+          _enc_after == _enc_before
+          and b"SECRET-PLAINTEXT-LEAK" not in _enc_after)
+    # UI 接线：移入密库走 move_to_vault（会清快照）；失败有提示文案
+    _qt_src = open(os.path.join(SRC, "youboard_qt.py"), encoding="utf-8").read()
+    check("review: UI move-to-vault uses move_to_vault",
+          "self.store.move_to_vault(h)" in _qt_src)
+    check("review: UI has save-failure / load-failure messages",
+          "vault_save_failed" in _qt_src and "history_load_failed" in _qt_src
+          and "store.load_failed()" in _qt_src)
+
 def test_phone():
     import youboard_core as yc
     import youboard_phone as yp
@@ -1387,6 +1618,7 @@ def test_gui():
             vals.setdefault("name", vals.get("name", ""))
             return vals
 
+    store.save_snapshot("review: gui move before")
     _real_entry_cls = yq._VaultEntryDialog
     _vault_before = win.vault.count()
     # 专门补几条独立样本用于"移入密库"，避免删掉别处用例依赖的记录
@@ -1458,6 +1690,10 @@ def test_gui():
                                       len(_image_before), len(_image_after)))
     check("vault: moved hash really gone",
           all(h not in _text_after for h in _text_before[:1]))
+    _snap_dump = json.dumps([s.get("state") for s in store.get_snapshots()],
+                            ensure_ascii=False)
+    check("review: moving to vault also scrubs old snapshots (gui)",
+          not _text_before or _text_before[0] not in _snap_dump)
 
     # 3.3.2：移入保留原时间；移出按原时间归位（不丢记录，只是"藏进密库"）
     _old_ts = "2026-01-02T03:04:05"
@@ -2613,6 +2849,7 @@ def test_gui():
           app.quitOnLastWindowClosed() is False)
     _ccfg = yq.load_config()
     _ccfg["close_to_tray"] = True
+    _ccfg["close_action_remembered"] = True   # 3.4.0：记住过 → 点 ✕ 不再询问
     yq.save_config(_ccfg)
     check("close-to-tray: switch read from config",
           win._close_to_tray_enabled() is True)
@@ -2622,7 +2859,9 @@ def test_gui():
           and _cdlg._close_tray_cb.isChecked() is True)
     check("close-to-tray: row shows the current value",
           _cdlg._close_tray_state is not None
-          and _cdlg._close_tray_state.text() == yq.tr("set_close_tray_on")
+          and _cdlg._close_tray_state.text() == yq.tr(
+              "set_close_tray_now", v=yq.tr("set_close_tray_on"))
+          and "当前：" in _cdlg._close_tray_state.text()
           and "set_close_tray_desc" not in yq.STRINGS["zh"]
           and "set_close_tray_sub" not in yq.STRINGS["zh"])
     check("close-to-tray: label not bold / same size as siblings",
@@ -2633,7 +2872,8 @@ def test_gui():
     for _ in range(3):
         app.processEvents()
     check("close-to-tray: label follows the switch",
-          _cdlg._close_tray_state.text() == yq.tr("set_close_tray_off"),
+          _cdlg._close_tray_state.text() == yq.tr(
+              "set_close_tray_now", v=yq.tr("set_close_tray_off")),
           _cdlg._close_tray_state.text())
     _cdlg.close()
     _vis_before = win.isVisible()
@@ -2649,6 +2889,202 @@ def test_gui():
     yq.save_config(_ccfg)
     check("close-to-tray: turning it off restores direct exit",
           win._close_to_tray_enabled() is False)
+
+    # ---- 3.4.0：首次点 ✕ 询问「退出程序 / 收进托盘」+「记住我的选择」----
+    _ccfg = yq.load_config()
+    _ccfg["close_to_tray"] = True
+    _ccfg.pop("close_action_remembered", None)
+    yq.save_config(_ccfg)
+    _ask = yq._CloseChoiceDialog(win, win)
+    check("close dialog: two choices + remember unchecked by default",
+          _ask._quit_btn is not None and _ask._tray_btn is not None
+          and _ask._remember_cb is not None
+          and _ask._remember_cb.isChecked() is False
+          and _ask.choice() == "")
+    _ask_labels = [x.objectName() for x in _ask.findChildren(yq.QLabel)]
+    check("close dialog: no extra explanation text",
+          "retSub" not in _ask_labels and "retNote" not in _ask_labels
+          and "close_choice_sub" not in yq.STRINGS["zh"]
+          and "close_choice_note" not in yq.STRINGS["zh"]
+          and yq.tr("close_choice_remember") == "记住我的选择")
+    _ask_scr = (yq.QApplication.screenAt(yq.QCursor.pos())
+                or yq.QApplication.primaryScreen())
+    _ask_av = _ask_scr.availableGeometry()
+    _ask_w, _ask_h = _ask._target_size()
+    _ask_x, _ask_y = _ask._host_center(_ask_w, _ask_h)
+    check("close dialog: centered on the screen (not on the window)",
+          _ask._host is None
+          and abs(_ask_x + _ask_w // 2
+                  - (_ask_av.x() + _ask_av.width() // 2)) <= 2
+          and abs(_ask_y + _ask_h // 2
+                  - (_ask_av.y() + _ask_av.height() // 2)) <= 2,
+          "center=(%s,%s) screen=(%s,%s)" % (
+              _ask_x + _ask_w // 2, _ask_y + _ask_h // 2,
+              _ask_av.x() + _ask_av.width() // 2,
+              _ask_av.y() + _ask_av.height() // 2))
+    _ask._remember_cb.setChecked(True)
+    _ask._tray_btn.click()
+    check("close dialog: tray choice + remember readable",
+          _ask.choice() == "tray" and _ask.remember() is True
+          and _ask.result() == yq.QDialog.DialogCode.Accepted)
+    _ask2 = yq._CloseChoiceDialog(win, win)
+    _ask2._quit_btn.click()
+    check("close dialog: quit choice",
+          _ask2.choice() == "quit" and _ask2.remember() is False)
+    _ask2.deleteLater()
+
+    class _StubCloseChoice:
+        next_choice = "tray"
+        next_remember = False
+        accepted = True
+        calls = 0
+
+        def __init__(self, owner, app):
+            type(self).calls += 1
+            self._choice = type(self).next_choice
+            self._remember = type(self).next_remember
+
+        def exec(self):
+            return (yq.QDialog.DialogCode.Accepted if type(self).accepted
+                    else yq.QDialog.DialogCode.Rejected)
+
+        def choice(self):
+            return self._choice
+
+        def remember(self):
+            return self._remember
+
+    _real_close_cls = yq._CloseChoiceDialog
+    yq._CloseChoiceDialog = _StubCloseChoice
+    try:
+        # A) 没记住过 → 点 ✕ 会问；选收进托盘 → 隐藏，且 remembered 仍未写
+        _StubCloseChoice.calls = 0
+        _StubCloseChoice.accepted = True
+        _StubCloseChoice.next_choice = "tray"
+        _StubCloseChoice.next_remember = False
+        win.show()
+        for _ in range(6):
+            app.processEvents()
+        _vis_a = win.isVisible()
+        win.close()
+        for _ in range(6):
+            app.processEvents()
+        check("close dialog: first X asks, tray choice hides the window",
+              _StubCloseChoice.calls == 1 and _vis_a and not win.isVisible())
+        check("close dialog: non-remembered choice keeps asking next time",
+              yq.load_config().get("close_action_remembered") is not True
+              and yq.load_config().get("close_to_tray") is True)
+
+        # B) 取消 → 窗口不关
+        win.show()
+        for _ in range(6):
+            app.processEvents()
+        _StubCloseChoice.calls = 0
+        _StubCloseChoice.accepted = False
+        win.close()
+        for _ in range(6):
+            app.processEvents()
+        check("close dialog: cancel keeps the window open",
+              _StubCloseChoice.calls == 1 and win.isVisible())
+
+        # C) 勾「记住我」→ 写配置；之后再点 ✕ 不再问
+        _StubCloseChoice.accepted = True
+        _StubCloseChoice.next_choice = "tray"
+        _StubCloseChoice.next_remember = True
+        _StubCloseChoice.calls = 0
+        win.close()
+        for _ in range(6):
+            app.processEvents()
+        _c_after = yq.load_config()
+        check("close dialog: remember writes choice + flag",
+              _StubCloseChoice.calls == 1 and not win.isVisible()
+              and _c_after.get("close_action_remembered") is True
+              and _c_after.get("close_to_tray") is True)
+        win.show()
+        for _ in range(6):
+            app.processEvents()
+        _StubCloseChoice.calls = 0
+        win.close()
+        for _ in range(6):
+            app.processEvents()
+        check("close dialog: remembered choice skips the dialog",
+              _StubCloseChoice.calls == 0 and not win.isVisible())
+        win.show()
+        for _ in range(6):
+            app.processEvents()
+        _cdlg2 = yq.SettingsDialog(win)
+        check("close dialog: settings shows 当前：… for the remembered value",
+              _cdlg2._close_tray_state.text() == yq.tr(
+                  "set_close_tray_now", v=yq.tr("set_close_tray_on")))
+        _cdlg2.close()
+
+        # D) 「退出程序」+ 记住 → 只写配置（测试里不真的退出）
+        win._apply_close_choice("quit", True)
+        _c_q = yq.load_config()
+        check("close dialog: quit + remember writes config",
+              _c_q.get("close_to_tray") is False
+              and _c_q.get("close_action_remembered") is True)
+    finally:
+        yq._CloseChoiceDialog = _real_close_cls
+        _ccfg = yq.load_config()
+        _ccfg["close_to_tray"] = False
+        _ccfg.pop("close_action_remembered", None)
+        yq.save_config(_ccfg)
+        win.show()
+        for _ in range(6):
+            app.processEvents()
+
+    # ---- 3.4.0：设置里点保存不再误弹「临时会话已关闭，本次运行记录已清除」----
+    _real_tray = getattr(win, "_tray", None)
+
+    class _TraySpy:
+        def __init__(self):
+            self.msgs = []
+
+        def showMessage(self, *a, **k):
+            self.msgs.append(a[1] if len(a) > 1 else "")
+
+        def setIcon(self, *a):
+            pass
+
+        def setVisible(self, *a):
+            pass
+
+        def isVisible(self):
+            return True
+
+        def hide(self):
+            pass
+
+    _tspy = _TraySpy()
+    win._tray = _tspy
+    try:
+        _tcfg = yq.load_config()
+        _tcfg["temporary_session"] = False
+        yq.save_config(_tcfg)
+        win._session_active = False
+        win._session_baseline = None
+        win.set_temporary_session(False)
+        check("temp session: off -> off shows no toast",
+              _tspy.msgs == [], str(_tspy.msgs))
+        win.set_temporary_session(True, save=True)
+        check("temp session: turning on still notifies",
+              len(_tspy.msgs) == 1 and yq.tr("session_started") in _tspy.msgs[0],
+              str(_tspy.msgs))
+        win.set_temporary_session(True)
+        check("temp session: repeated on does not repeat toast",
+              len(_tspy.msgs) == 1, str(_tspy.msgs))
+        win.set_temporary_session(False, save=True)
+        check("temp session: turning off clears and notifies",
+              len(_tspy.msgs) == 2 and yq.tr("session_cleared") in _tspy.msgs[-1],
+              str(_tspy.msgs))
+        win._session_active = False
+        win._session_baseline = None
+        _tcfg = yq.load_config()
+        _tcfg["temporary_session"] = False
+        yq.save_config(_tcfg)
+    finally:
+        win._tray = _real_tray
 
     # ---- v3.3.7：托盘图标自动提升只做一次，绝不覆盖用户在系统设置里的选择 ----
     import types as _types
@@ -3000,18 +3436,23 @@ def test_gui():
     check("ui: manage menu is an independent top-level popup",
           "menu = _RoundMenu(None)" in _qt_src
           and "menu.setStyleSheet(self.styleSheet())" in _qt_src)
+    check("ui: manage menu is anchored inside the main window",
+          "def _manage_menu_pos" in _qt_src
+          and "menu.exec(self._manage_menu_pos(menu, btn))" in _qt_src)
     # 排序下拉的窗口带 pad 柔边，必须左移 pad 才能让可见卡片与按钮左缘对齐。
     check("ui: sort popup card aligns with its button",
           "QPoint(-pad, self.height())" in _qt_src)
     # 外框必须画在内容面上（四边同一支笔），否则 150% DPI 下会出现
     # "左边有线、右边没线"的不对称（用户截图反馈）。
-    check("ui: window border is drawn on the background layer",
+    check("ui: window border follows DWM rounded corners (antialiased, continuous)",
           "_bg_label.set_border(not maxed)" in _qt_src
           and "class _BackgroundLabel" in _qt_src
           and "self._show_border" in _qt_src
-          and "Antialiasing, False" in _qt_src
-          and "p.fillRect(QRectF(rect.left(), rect.top(), 1.0, rect.height()), col)"
-          in _qt_src)
+          and "def _paint_window_outline" in _qt_src
+          and "WINDOW_DWM_CORNER_RADIUS" in _qt_src
+          and "_paint_window_outline(p, self.rect())" in _qt_src
+          and "_fillRect(QRectF(rect.left(), rect.top(), 1.0, rect.height()), col)"
+          not in _qt_src)
     # 菜单圆角自绘，但**绝不能**偏移布局（actionGeometry/actionAt 覆盖会
     # 让文字与点击区错位——严重 bug，已回退）。布局必须与原生 QMenu 一致。
     check("ui: menu rounding never shifts the layout",
@@ -3188,6 +3629,40 @@ def test_gui():
         check("gui screenshot", True)
     except Exception as ex:
         check("gui screenshot", False, str(ex))
+    # ---- 3.4.0：「管理」下拉菜单要在主窗口内侧 ----
+    _mm = yq._RoundMenu(None)
+    _mm.addAction("测试菜单项")
+    _mm.addAction("再来一个长一点的项目")
+    _mm_hint = _mm.sizeHint()
+    _mm_pos = win._manage_menu_pos(_mm, win._manage_btn)
+    _mtl = win.mapToGlobal(yq.QPoint(0, 0))
+    _mb = win._manage_btn.mapToGlobal(yq.QPoint(0, 0))
+    check("manage menu: anchored inside the window",
+          _mm_pos.x() >= _mtl.x()
+          and _mm_pos.x() + _mm_hint.width() <= _mtl.x() + win.width()
+          and _mm_pos.y() >= _mtl.y()
+          and _mm_pos.y() + _mm_hint.height() <= _mtl.y() + win.height()
+          and _mm_pos.y() >= _mb.y() + win._manage_btn.height() - 1,
+          "pos=(%s,%s) size=(%s,%s) win=(%s,%s)" % (
+              _mm_pos.x(), _mm_pos.y(), _mm_hint.width(), _mm_hint.height(),
+              win.width(), win.height()))
+    check("manage menu: right-aligned to its button",
+          abs(_mm_pos.x() + _mm_hint.width()
+              - (_mb.x() + win._manage_btn.width())) <= 1,
+          "pos.x=%s hint.w=%s btn.right=%s" % (
+              _mm_pos.x(), _mm_hint.width(),
+              _mb.x() + win._manage_btn.width()))
+    _mm.deleteLater()
+
+
+    # 3.4.0：测试末尾会 win.close() —— 先记成「已记住选择」避免弹关闭询问卡片挂在 exec()
+    try:
+        _endcfg = yq.load_config()
+        _endcfg["close_to_tray"] = False
+        _endcfg["close_action_remembered"] = True
+        yq.save_config(_endcfg)
+    except Exception:
+        pass
     for w in (dlg, win):
         try:
             w.close()
@@ -3683,6 +4158,8 @@ def main():
     test_extension()
     print("== core ==")
     test_core()
+    print("== review fixes ==")
+    test_review_fixes()
     print("== phone ==")
     test_phone()
     print("== ai ==")

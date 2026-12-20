@@ -404,6 +404,24 @@ class _RootSurface(QWidget):
             super().paintEvent(event)
 
 
+def _paint_window_outline(painter, rect, radius=None):
+    """沿 DWM 的圆角整圈描 1px 边（3.4.0 圆角过渡）。
+
+    Win11 给无边框窗口裁的圆角是 8 逻辑像素（150% DPI 下实测 12 物理像素）。
+    以前外框是四条 fillRect 直着画到角上：弧线那一段被 DWM 裁掉、没有描边，
+    四角看起来"断一下 / 过渡不自然"。这里用抗锯齿圆角路径描整圈，半径与
+    DWM 的圆角对齐（描边中心线内缩 0.5px → 半径 r-0.5）。
+    """
+    if radius is None:
+        radius = WINDOW_DWM_CORNER_RADIUS
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(qcolor(C['BORDER_LT']), 1.0)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    rr = max(0.0, float(radius) - 0.5)
+    painter.drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5),
+                            rr, rr)
 class _BackgroundLabel(QLabel):
     """铺满窗口的背景层；同时负责画最外沿的 1px 描边。
 
@@ -430,23 +448,9 @@ class _BackgroundLabel(QLabel):
             return
         try:
             p = QPainter(self)
-            # 关键：必须关抗锯齿，并按"整像素"画这一圈 1px 描边。
-            # 以前开着抗锯齿用 drawRect 画，1px 在 150% DPI 下会被摊成
-            # 2 个物理像素、还带半透明；它又和 root layout 的 1px 边距叠加，
-            # 于是最左侧实际占了 2 个逻辑像素 —— 与上/右/下三边不一致，
-            # 看起来就是"最左边那一列整体往下/往右挪了 1~2 像素"
-            # （点「管理」触发整窗重绘时最容易被看出来）。
-            p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-            pen = QPen(qcolor(C['BORDER_LT']), 1)
-            pen.setCosmetic(True)
-            p.setPen(pen)
-            # 四条边分别用 fillRect 画，保证每条都落在整像素上
-            rect = QRectF(self.rect())
-            col = qcolor(C['BORDER_LT'])
-            p.fillRect(QRectF(rect.left(), rect.top(), rect.width(), 1.0), col)
-            p.fillRect(QRectF(rect.left(), rect.bottom() - 1.0, rect.width(), 1.0), col)
-            p.fillRect(QRectF(rect.left(), rect.top(), 1.0, rect.height()), col)
-            p.fillRect(QRectF(rect.right() - 1.0, rect.top(), 1.0, rect.height()), col)
+            # 3.4.0：整圈跟着 DWM 的圆角走（抗锯齿）——以前四条直 fillRect
+            # 会在圆角弧线那一段被 DWM 裁掉，四个角看起来没有收边、过渡不自然。
+            _paint_window_outline(p, self.rect())
             p.end()
         except Exception:
             pass
@@ -480,13 +484,8 @@ class _FrameOverlay(QWidget):
             return
         try:
             p = QPainter(self)
-            p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-            col = qcolor(C['BORDER_LT'])
-            r = self.rect()
-            p.fillRect(QRectF(r.left(), r.top(), r.width(), 1.0), col)
-            p.fillRect(QRectF(r.left(), r.bottom() - 1.0, r.width(), 1.0), col)
-            p.fillRect(QRectF(r.left(), r.top(), 1.0, r.height()), col)
-            p.fillRect(QRectF(r.right() - 1.0, r.top(), 1.0, r.height()), col)
+            # 3.4.0：与背景层同一支笔、同一条圆角路径，整圈连续
+            _paint_window_outline(p, self.rect())
             p.end()
         except Exception:
             pass
@@ -1078,6 +1077,9 @@ def _force_square_corners(widget):
 
 # 主窗口圆角半径（逻辑像素）：像 DeepSeek / Win11 那种小幅圆角，不夸张
 MAIN_WINDOW_RADIUS = 14
+# Win11 DWM 给 DWMWCP_ROUND 窗口裁的圆角半径（逻辑像素）：150% DPI 实测
+# 12 物理像素 = 8 逻辑像素。描边半径要对齐它，弧线那一段才不会缺边。
+WINDOW_DWM_CORNER_RADIUS = 8
 
 
 def _clear_window_region(widget):
@@ -2039,6 +2041,8 @@ STRINGS = {
         "vault_summary_file": "文件 · {n} 个",
         "vault_need_content": "名称和内容至少填一个",
         "vault_saved": "已保存到密库", "vault_deleted": "已从密库删除",
+        "vault_save_failed": "保存失败：密库文件写不进去，原记录已保留。请检查磁盘空间 / 权限后重试",
+        "history_load_failed": "历史文件读取失败，原文件已原样保留、不会被空历史覆盖。\n\n{path}\n\n请先备份该文件；确认要重新开始（新建空历史）时，把它改名或移到别处后再重启 YouBoard。",
         "st_vault_moved": "已移入密库，剪贴板历史里的那条已删除",
         "vault_renamed": "名称已更新",
         "vault_copied": "已复制到剪贴板（不会进剪贴板历史）",
@@ -2166,6 +2170,13 @@ STRINGS = {
         "set_bridge_hint": "在扩展的「设置」里粘贴这一行",
         "bridge_copied": "已按扩展的请求复制到系统剪贴板",
         "set_close_tray_on": "收进托盘", "set_close_tray_off": "直接退出",
+        "set_close_tray_now": "当前：{v}",
+        "close_choice_title": "关闭 YouBoard",
+
+        "close_choice_quit": "退出程序",
+        "close_choice_tray": "收进托盘",
+        "close_choice_remember": "记住我的选择",
+
         "set_ai_model_label": "显示名",
         "set_ai_model_ph": "接口真正用的模型 id",
         "set_ai_model_label_ph": "显示名（可自行更改）",
@@ -2549,6 +2560,8 @@ STRINGS = {
         "vault_summary_file": "File · {n} item(s)",
         "vault_need_content": "Fill in a name or some content",
         "vault_saved": "Saved to vault", "vault_deleted": "Removed from vault",
+        "vault_save_failed": "Save failed: could not write the vault file; the original record was kept. Check disk space / permissions and retry",
+        "history_load_failed": "Could not read the clipboard history file. The original file was left untouched (not overwritten with an empty history).\n\n{path}\n\nPlease back it up first. To start fresh, rename or move this file away and restart YouBoard.",
         "st_vault_moved": "Moved into the vault — the copy in clipboard history was deleted",
         "vault_renamed": "Name updated",
         "vault_copied": "Copied (not added to clipboard history)",
@@ -2678,6 +2691,13 @@ STRINGS = {
         "set_bridge_hint": "Paste this line into the extension's settings",
         "bridge_copied": "Copied to the system clipboard (requested by the extension)",
         "set_close_tray_on": "Keep in tray", "set_close_tray_off": "Quit",
+        "set_close_tray_now": "Current: {v}",
+        "close_choice_title": "Close YouBoard",
+
+        "close_choice_quit": "Quit",
+        "close_choice_tray": "Keep in tray",
+        "close_choice_remember": "Remember my choice",
+
         "set_ai_model_label": "Display name",
         "set_ai_model_ph": "real model id used by the API",
         "set_ai_model_label_ph": "display name (editable)",
@@ -4571,6 +4591,53 @@ class _CardOverlayDialog(QDialog):
         return super().eventFilter(obj, event)
 
 
+class _CloseChoiceDialog(_CardOverlayDialog):
+    """点 ✕ 时问一次：退出程序，还是收进托盘在后台继续运行（3.4.0）。
+
+    可勾「记住我的选择」——勾了并确认后写 close_action_remembered；
+    以后点 ✕ 直接按这次的选择执行，不再询问；没勾的下次还会问。
+    """
+
+    CARD_WIDTH = 480
+
+    def __init__(self, owner, app):
+        super().__init__(owner, app, "✕", tr("close_choice_title"))
+        # 3.4.0：关闭确认卡片出现在**屏幕正中间**，不是主窗口中间。
+        # _CardOverlayDialog 默认按宿主窗口居中；_host=None 时 _centered_pos 走屏幕居中。
+        self._host = None
+        self._choice = ""
+        lay = self._lay
+        self._remember_cb = QCheckBox(tr("close_choice_remember"))
+        self._remember_cb.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        lay.addWidget(self._remember_cb)
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        cancel = QPushButton(tr("btn_cancel"))
+        cancel.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        cancel.clicked.connect(self.reject)
+        buttons.addWidget(cancel)
+        buttons.addStretch()
+        self._quit_btn = QPushButton(tr("close_choice_quit"))
+        self._quit_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self._quit_btn.clicked.connect(lambda: self._pick("quit"))
+        buttons.addWidget(self._quit_btn)
+        self._tray_btn = QPushButton(tr("close_choice_tray"))
+        self._tray_btn.setObjectName("retSave")
+        self._tray_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self._tray_btn.clicked.connect(lambda: self._pick("tray"))
+        buttons.addWidget(self._tray_btn)
+        lay.addLayout(buttons)
+
+    def _pick(self, choice):
+        self._choice = choice
+        self.accept()
+
+    def choice(self):
+        """'quit' 或 'tray'（取消返回空串）。"""
+        return self._choice
+
+    def remember(self):
+        return bool(self._remember_cb.isChecked())
 class _RetentionDialog(_CardOverlayDialog):
     """历史保留策略（卡片式弹层，样式与「自定义皮肤」一致）。"""
 
@@ -9529,6 +9596,16 @@ class YouBoardApp(QMainWindow):
     # Snapshot history
     # ------------------------------------------------------------------
     def _refresh_history_list(self, animate=False):
+        # 3.3.10：清空列表会销毁旧的 item；先把上一轮快照高亮动画停掉、
+        # 丢掉旧引用，否则 QTimer 再 tick 到已销毁 item 会原生崩溃（无头门禁
+        # 里加了快照后用例如实踩到过）。这是补回归时暴露的原有时序问题。
+        _t = getattr(self, "_snap_anim_timer", None)
+        if _t is not None:
+            try:
+                _t.stop()
+            except Exception:
+                pass
+        self._snap_anim_item = None
         self._hist_list.clear()
         snaps = list(reversed(self.store.get_snapshots()))
         self._hist_ids = []
@@ -10319,6 +10396,9 @@ class YouBoardApp(QMainWindow):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         if _vault_add_from_values(self.vault, dlg.values()) is None:
+            # 3.3.10：密库写盘失败时必须保留历史原件，并明确提示重试（以前这里
+            # 只要 add 返回条目（即使 _save 失败）就会继续删原件）
+            self._set_status(tr("vault_save_failed"), "warn")
             return
         # 移进密库 = 从剪贴板历史里挪走这条（不是删掉：记录已带着原时间存进密库，
         # 之后在密库里右键「移出密库」就能按当初的时间原样放回历史）
@@ -10326,7 +10406,9 @@ class YouBoardApp(QMainWindow):
         try:
             h = str(entry.get("hash") or "")
             if h:
-                self.store.delete_many([h])
+                # 3.3.10：移入密库要连旧的历史快照一起清掉同一条原文，
+                # 否则恢复快照 / 云同步会把已经进密库的内容再漏出去。
+                self.store.move_to_vault(h)
                 moved = True
         except Exception:
             moved = False
@@ -10662,8 +10744,34 @@ class YouBoardApp(QMainWindow):
         menu.addAction(tr("m_clear_all"), self._clear_all)
         btn = self._manage_btn
         QTimer.singleShot(80, lambda: self._geo_snapshot("menu-open"))
-        menu.exec(btn.mapToGlobal(QPoint(0, btn.height())))
+        menu.exec(self._manage_menu_pos(menu, btn))
         self._geo_snapshot("after")
+
+    def _manage_menu_pos(self, menu, btn):
+        """「管理」下拉菜单的位置（3.4.0）：右对齐按钮，并夹在主窗口内侧。
+
+        以前是 menu.exec(btn.mapToGlobal(QPoint(0, btn.height())))：左对齐按钮
+        往下弹，窗口窄一点 / 按钮靠右时菜单右半边直接伸到窗口外面去了。
+        现在默认右对齐按钮右缘（更符合下拉菜单习惯），再把整体夹回主窗口里。
+        """
+        try:
+            hint = menu.sizeHint()
+            mw = max(1, int(hint.width()))
+            mh = max(1, int(hint.height()))
+            tl = self.mapToGlobal(QPoint(0, 0))
+            wl, wt = int(tl.x()), int(tl.y())
+            wr, wb = wl + int(self.width()), wt + int(self.height())
+            bt = btn.mapToGlobal(QPoint(0, 0))
+            bx = int(bt.x()) + int(btn.width()) - mw
+            margin = 8
+            bx = max(wl + margin, min(bx, wr - margin - mw))
+            by = int(bt.y()) + int(btn.height())
+            if by + mh > wb - margin:
+                by = int(bt.y()) - mh
+            by = max(wt + margin, min(by, wb - margin - mh))
+            return QPoint(bx, by)
+        except Exception:
+            return btn.mapToGlobal(QPoint(0, btn.height()))
 
     # ------------------------------------------------------------------
     # Monitor integration
@@ -11182,14 +11290,50 @@ class YouBoardApp(QMainWindow):
                 pass
         self._set_status(tr("win_hidden_tray"), "ok")
 
+    def _apply_close_choice(self, choice, remember=False):
+        """记录点 ✕ 的选择：close_to_tray 记最近一次选择；勾「记住」才不再询问。"""
+        try:
+            cfg = load_config()
+            cfg["close_to_tray"] = (choice == "tray")
+            if remember:
+                cfg["close_action_remembered"] = True
+            save_config(cfg)
+        except Exception:
+            pass
+
+    def _ask_close_choice(self):
+        """点 ✕ 时弹卡片问：退出程序还是收进托盘；可勾「记住我的选择」。"""
+        try:
+            dlg = _CloseChoiceDialog(self, self)
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return None
+            choice = dlg.choice()
+            if choice not in ("quit", "tray"):
+                return None
+            self._apply_close_choice(choice, dlg.remember())
+            return choice
+        except Exception:
+            return "tray" if self._close_to_tray_enabled() else "quit"
+
     def closeEvent(self, event):
-        """X 按钮：默认直接退出；开启「点 ✕ 收进托盘」后只隐藏窗口。"""
+        """X 按钮：没记住过选择就先问（退出 / 收进托盘 + 记住我）；记住后直接照办。"""
         if (not getattr(self, "_quitting", False)
-                and not getattr(self, "_restarting", False)
-                and self._close_to_tray_enabled()):
-            self._hide_to_tray()
-            event.ignore()
-            return
+                and not getattr(self, "_restarting", False)):
+            if load_config().get("close_action_remembered", False):
+                if self._close_to_tray_enabled():
+                    self._hide_to_tray()
+                    event.ignore()
+                    return
+            else:
+                _choice = self._ask_close_choice()
+                if _choice is None:
+                    event.ignore()
+                    return
+                if _choice == "tray":
+                    self._hide_to_tray()
+                    event.ignore()
+                    return
+                # 选择「退出程序」→ 继续走下面的退出流程
         self._pending_image = None
         self._cancel_image_loader()
         self._wait_aux_workers()
@@ -11807,9 +11951,11 @@ class YouBoardApp(QMainWindow):
     def set_temporary_session(self, on, save=False):
         """开关临时会话：开启=正常记录并标记会话；关闭=清空本次记录。"""
         on = bool(on)
+        was = bool(getattr(self, "_session_active", False))
         if on:
-            self._start_session()
-        else:
+            if not was:
+                self._start_session()
+        elif was:
             self._end_session()
         if save:
             try:
@@ -11820,7 +11966,10 @@ class YouBoardApp(QMainWindow):
                 pass
         if getattr(self, "_tray_session_act", None) is not None:
             self._tray_session_act.setChecked(on)
-        if getattr(self, "_tray", None) is not None:
+        # 3.4.0：只有真的从开→关 / 从关→开才弹托盘提示。
+        # 以前设置窗口每次存盘都会调到这里，复选框明明没勾也弹
+        # 「临时会话已关闭，本次运行记录已清除」——其实什么都没清。
+        if was != on and getattr(self, "_tray", None) is not None:
             try:
                 self._tray.showMessage(
                     "YouBoard", tr("session_started") if on else tr("session_cleared"),
@@ -14809,7 +14958,8 @@ class SettingsDialog(QDialog):
         """把「关闭窗口行为」的当前取值显示在开关左边。"""
         on = self._close_tray_cb.isChecked()
         self._close_tray_state.setText(
-            tr("set_close_tray_on") if on else tr("set_close_tray_off"))
+            tr("set_close_tray_now",
+               v=tr("set_close_tray_on") if on else tr("set_close_tray_off")))
         self._close_tray_state.setStyleSheet(
             f"color: {C['ACCENT'] if on else C['TEXT_SEC']};"
             f" font-size: 11px;")
@@ -16586,6 +16736,7 @@ class VaultDialog(QDialog):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         if _vault_add_from_values(self.vault, dlg.values()) is None:
+            self._status.setText(tr("vault_save_failed"))
             return
         self._search.clear()
         self._reload()
@@ -16603,6 +16754,8 @@ class VaultDialog(QDialog):
                              name=vals["name"]):
             self._reload()
             self._status.setText(tr("vault_saved"))
+        else:
+            self._status.setText(tr("vault_save_failed"))
 
     def _rename_entry(self):
         entry = self._current_entry()
@@ -17175,6 +17328,10 @@ def main():
     monitor.start()
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    if store.load_failed():
+        # 3.3.10：历史读取失败时原文件受保护（自动写盘已暂停），明确提示用户
+        QMessageBox.warning(None, APP_NAME,
+                            tr("history_load_failed", path=HISTORY_FILE))
     app.installEventFilter(_ThemeTitleBarFilter(app))
     # 托盘程序：绝不因为"最后一个窗口被关掉"就自己结束进程。
     # 否则收进托盘 / 关掉导入窗口这类操作会让程序悄悄退出（用户要手动再打开）。
