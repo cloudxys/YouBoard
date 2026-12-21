@@ -2334,6 +2334,7 @@ STRINGS = {
         "purge_done": "已清理 {n} 条失效记录",
         "set_hotkey_title": "全局快捷键",
         "set_hotkey_desc": "按下快捷键显示/隐藏 YouBoard（如 alt+q、ctrl+shift+v）",
+        "hotkey_register_failed": "全局快捷键 {hk} 注册失败（可能被其他程序占用）—— 请在 设置 → 快捷键设置 里换一个",
         "set_hotkeys_entry": "快捷键设置",
         "set_hotkeys_title": "动作快捷键",
         "hk_copy": "复制选中",
@@ -2856,6 +2857,7 @@ STRINGS = {
         "purge_done": "Purged {n} missing entries",
         "set_hotkey_title": "HOTKEY",
         "set_hotkey_desc": "Press shortcut to show/hide YouBoard (e.g. alt+q, ctrl+shift+v)",
+        "hotkey_register_failed": "Global hotkey {hk} could not be registered (another app may be using it). Pick a different one in Settings → Hotkey Settings.",
         "set_hotkeys_entry": "Hotkey Settings",
         "set_hotkeys_title": "Action Hotkeys",
         "hk_copy": "Copy",
@@ -6464,15 +6466,24 @@ class _HotkeyWorker(threading.Thread):
         self._vk = vk
         self.pressed = False
         self._running = True
+        # 3.4.1：注册结果（None=还没结果；True=成功；False=失败）——
+        # 失败时主线程要能收到提示，不能像以前那样静默地永远等不到热键。
+        self.ok = None
+        self.failed = False
 
     def run(self):
         user32 = ctypes.windll.user32
         # Try to register; if fails, unregister stale entry and retry
-        if not user32.RegisterHotKey(None, HOTKEY_ID, self._mods, self._vk):
+        ok = user32.RegisterHotKey(None, HOTKEY_ID, self._mods, self._vk)
+        if not ok:
             user32.UnregisterHotKey(None, HOTKEY_ID)
             import time
             time.sleep(0.1)
-            user32.RegisterHotKey(None, HOTKEY_ID, self._mods, self._vk)
+            ok = user32.RegisterHotKey(None, HOTKEY_ID, self._mods, self._vk)
+        self.ok = bool(ok)
+        if not ok:
+            self.failed = True
+            return
         msg = ctypes.wintypes.MSG()
         while self._running:
             ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
@@ -12151,46 +12162,97 @@ class YouBoardApp(QMainWindow):
     WM_HOTKEY = 0x0312
 
     def _register_hotkey(self):
-        """Register global hotkey using keyboard library (reliable) or Win32 fallback."""
+        """注册全局显示/隐藏快捷键。
+
+        3.4.1：Windows 一律走 Win32 RegisterHotKey（_HotkeyWorker），不再用
+        keyboard.add_hotkey(..., suppress=True)。后者会装一个全局低级键盘钩子，
+        在按下 Alt 的瞬间就把修饰键吞掉 → 3ds Max 的 Alt+中键旋转 / Alt+左键减选
+        全部失效；而且换过快捷键之后旧钩子还在，Alt 照样用不了。
+        RegisterHotKey 由系统只投递组合键的 WM_HOTKEY，不碰修饰键本身。
+        """
         cfg = load_config()
         hk = cfg.get("hotkey", "alt+q")
+        self._hotkey_registered = False
+        self._hk_fail_notified = None
         if IS_MAC:
             self._hk_worker = _MacHotkeyListener(hk, self._on_hotkey_threadsafe)
             self._hk_worker.start()
             self._hotkey_registered = True
             return
+        if IS_WIN:
+            mods, vk = self._parse_hotkey(hk)
+            self._hk_worker = _HotkeyWorker(mods, vk)
+            self._hk_worker.start()
+            self._hotkey_registered = True
+            self._hk_timer = QTimer(self)
+            self._hk_timer.timeout.connect(self._poll_hk_flag)
+            self._hk_timer.start(50)
+            return
+        # 其它平台（目前不支持）沿用旧的 keyboard 库路径
         if HAS_KEYBOARD:
             try:
-                # keyboard library uses same format: 'win+f8', 'ctrl+alt+q', etc.
-                self._hk_hotkey_name = _keyboard_lib.add_hotkey(hk, self._on_hotkey_threadsafe, suppress=True)
+                self._hk_hotkey_name = _keyboard_lib.add_hotkey(
+                    hk, self._on_hotkey_threadsafe)
                 self._hotkey_registered = True
-                return
             except Exception:
                 pass
-        # Fallback: Win32 thread approach
-        mods, vk = self._parse_hotkey(hk)
-        self._hk_worker = _HotkeyWorker(mods, vk)
-        self._hk_worker.start()
-        self._hotkey_registered = True
-        # Poll the worker's flag
-        self._hk_timer = QTimer(self)
-        self._hk_timer.timeout.connect(self._poll_hk_flag)
-        self._hk_timer.start(50)
 
     def _on_hotkey_threadsafe(self):
         """Called from keyboard library's thread; marshal to Qt main thread via QTimer."""
         QTimer.singleShot(0, self._on_hotkey)
 
     def _poll_hk_flag(self):
-        if hasattr(self, '_hk_worker') and self._hk_worker.pressed:
-            self._hk_worker.pressed = False
+        w = getattr(self, '_hk_worker', None)
+        if w is None:
+            return
+        if getattr(w, 'failed', False):
+            # 3.4.1：RegisterHotKey 注册失败 → 明确告诉用户（可能被别的程序占用）
+            self._hotkey_registered = False
+            hk = str(load_config().get("hotkey", "alt+q"))
+            if getattr(self, '_hk_fail_notified', None) != hk:
+                self._hk_fail_notified = hk
+                self._notify_hotkey_failed(hk)
+            return
+        if getattr(w, 'ok', None) is True:
+            self._hotkey_registered = True
+        if getattr(w, 'pressed', False):
+            w.pressed = False
             self._on_hotkey()
+
+    def _notify_hotkey_failed(self, hk):
+        """3.4.1：快捷键注册失败时给提示（不再静默失效）。"""
+        try:
+            msg = tr("hotkey_register_failed", hk=_hotkey_display(hk))
+        except Exception:
+            msg = "Hotkey registration failed: " + str(hk)
+        try:
+            self._set_status(msg, "warn")
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_tray", None) is not None:
+                self._tray.showMessage(
+                    "YouBoard", msg,
+                    QSystemTrayIcon.MessageIcon.Warning, 4000)
+        except Exception:
+            pass
 
     def _unregister_hotkey(self):
         if hasattr(self, '_hk_timer'):
             self._hk_timer.stop()
-        if hasattr(self, '_hk_worker') and self._hk_worker:
-            self._hk_worker.stop()
+        w = getattr(self, '_hk_worker', None)
+        if w is not None:
+            try:
+                w.stop()
+            except Exception:
+                pass
+            try:
+                # 等旧线程把 RegisterHotKey 注销掉再换新的（同一线程会重新注册）；
+                # 不等的话“换快捷键”时新旧线程可能撞上同一时刻，导致注册失败。
+                if w.is_alive() and w is not threading.current_thread():
+                    w.join(1.5)
+            except Exception:
+                pass
             self._hk_worker = None
         # Clean up keyboard library hook
         if HAS_KEYBOARD and hasattr(self, '_hk_hotkey_name'):
@@ -12207,29 +12269,20 @@ class YouBoardApp(QMainWindow):
         MOD_CTRL = 0x0002
         MOD_SHIFT = 0x0004
         MOD_WIN = 0x0008
-        parts = hk_str.lower().replace(" ", "").split("+")
+        spec = _spec_to_vk(hk_str)
+        if not spec:
+            return MOD_ALT, ord("Q")  # 默认
+        modset, vk = spec
         mods = 0
-        vk = 0
-        for p in parts:
-            if p == "alt":
-                mods |= MOD_ALT
-            elif p in ("ctrl", "control"):
-                mods |= MOD_CTRL
-            elif p == "shift":
-                mods |= MOD_SHIFT
-            elif p in ("win", "super"):
-                mods |= MOD_WIN
-            elif len(p) == 1 and p.isalpha():
-                vk = ord(p.upper())
-            elif len(p) == 1 and p.isdigit():
-                vk = ord(p)  # '0'=0x30, '1'=0x31, etc.
-            elif p.startswith("f") and p[1:].isdigit():
-                vk = 0x70 + int(p[1:]) - 1  # F1=0x70
-        if vk == 0:
-            vk = ord("Q")  # default
-            mods = MOD_ALT
+        if "alt" in modset:
+            mods |= MOD_ALT
+        if "ctrl" in modset:
+            mods |= MOD_CTRL
+        if "shift" in modset:
+            mods |= MOD_SHIFT
+        if "win" in modset:
+            mods |= MOD_WIN
         return mods, vk
-
     def _on_hotkey(self):
         """Toggle window visibility on hotkey press (with debounce)."""
         import time

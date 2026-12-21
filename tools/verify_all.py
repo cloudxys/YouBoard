@@ -3603,6 +3603,116 @@ def test_gui():
         time.sleep(0.02)
     check("hotkey toggles back", win.isVisible() == vis0)
 
+    # ---- 3.4.1：全局快捷键改走 Win32 RegisterHotKey，不再用 keyboard 的 suppress 钩子 ----
+    # 旧实现 keyboard.add_hotkey(..., suppress=True) 会把 Alt 当“待完成的组合键修饰符”
+    # 提前吞掉 → 3ds Max 的 Alt+中键旋转 / Alt+左键减选失效；换了快捷键旧钩子也还在。
+    # RegisterHotKey 由系统只投递 WM_HOTKEY，不碰修饰键 → Alt/Ctrl/Shift + 鼠标都正常。
+    _hkw_orig = yq._HotkeyWorker
+    _hk_add_orig = yq._keyboard_lib.add_hotkey
+    _hk_cfg_saved = yq.load_config()
+    _hk_saved = _hk_cfg_saved.get("hotkey", "alt+q")
+    _hk_add_calls = []
+    _hk_tray_orig = getattr(win, "_tray", None)
+
+    def _hk_add_spy(*a, **k):
+        _hk_add_calls.append((a, k))
+        raise AssertionError("main hotkey must not use keyboard.add_hotkey")
+
+    class _HkStubWorker:
+        made = []
+        fail_next = False
+
+        def __init__(self, mods, vk):
+            self.mods = mods
+            self.vk = vk
+            self.pressed = False
+            self.ok = None
+            self.failed = False
+            self.alive = False
+            type(self).made.append(self)
+            if type(self).fail_next:
+                self.failed = True
+                self.ok = False
+
+        def start(self):
+            self.alive = not self.failed
+
+        def is_alive(self):
+            return self.alive
+
+        def stop(self):
+            self.alive = False
+
+        def join(self, timeout=None):
+            pass
+
+    class _HkTraySpy:
+        def __init__(self):
+            self.msgs = []
+
+        def showMessage(self, *a, **k):
+            self.msgs.append(a[1] if len(a) > 1 else "")
+
+    _hkt = _HkTraySpy()
+    win._tray = _hkt
+    yq._HotkeyWorker = _HkStubWorker
+    yq._keyboard_lib.add_hotkey = _hk_add_spy
+    try:
+        _hcfg = yq.load_config()
+        _hcfg["hotkey"] = "alt+q"
+        yq.save_config(_hcfg)
+        _HkStubWorker.made.clear()
+        win._register_hotkey()
+        _hw = _HkStubWorker.made[-1]
+        check("hotkey: Windows uses Win32 RegisterHotKey (not the keyboard lib)",
+              _hw.mods == 0x0001 and _hw.vk == ord("Q")
+              and not _hk_add_calls and not hasattr(win, "_hk_hotkey_name"))
+        check("hotkey: Alt/Ctrl/Shift stay free for mouse combos (no suppressing hook)",
+              "add_hotkey(hk, self._on_hotkey_threadsafe, suppress=True)" not in src
+              and "add_hotkey(hk, self._on_hotkey_threadsafe)" not in src
+              and "self._hk_worker = _HotkeyWorker(mods, vk)" in src)
+        _hcfg["hotkey"] = "ctrl+shift+v"
+        yq.save_config(_hcfg)
+        win._unregister_hotkey()
+        win._register_hotkey()
+        _hw2 = _HkStubWorker.made[-1]
+        check("hotkey: changing hotkey keeps using RegisterHotKey (no lingering hook)",
+              _hw2.vk == ord("V") and _hw2.mods == 0x0006
+              and not _hk_add_calls and not hasattr(win, "_hk_hotkey_name"))
+        _pm = yq.YouBoardApp._parse_hotkey
+        check("hotkey: Alt/Ctrl/Shift/Win map to RegisterHotKey modifier bits",
+              _pm("alt+q") == (0x0001, ord("Q"))
+              and _pm("ctrl+shift+v") == (0x0006, ord("V"))
+              and _pm("ctrl+alt+shift+win+f8") == (0x000F, 0x77)
+              and _pm("ctrl+enter") == (0x0002, 0x0D)
+              and _pm("shift+space") == (0x0004, 0x20))
+        _HkStubWorker.fail_next = True
+        _hcfg["hotkey"] = "alt+q"
+        yq.save_config(_hcfg)
+        win._unregister_hotkey()
+        win._register_hotkey()
+        win._poll_hk_flag()
+        check("hotkey: registration failure shows a warning (not silent)",
+              len(_hkt.msgs) == 1 and "注册失败" in _hkt.msgs[0]
+              and "ALT" in _hkt.msgs[0].upper()
+              and win._hotkey_registered is False,
+              str(_hkt.msgs)[:120])
+        win._poll_hk_flag()
+        check("hotkey: failure hint is not repeated each poll",
+              len(_hkt.msgs) == 1)
+        _HkStubWorker.fail_next = False
+    finally:
+        try:
+            win._unregister_hotkey()
+        except Exception:
+            pass
+        win._tray = _hk_tray_orig
+        yq._HotkeyWorker = _hkw_orig
+        yq._keyboard_lib.add_hotkey = _hk_add_orig
+        _hcfg = yq.load_config()
+        _hcfg["hotkey"] = _hk_saved
+        yq.save_config(_hcfg)
+
     dlg = yq.SettingsDialog(win)
     check("settings sound cbs", set(dlg._snd_cbs) == {"copy", "paste"})
     check("settings default sound is builtin",
